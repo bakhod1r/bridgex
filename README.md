@@ -1,12 +1,37 @@
-# bridgex
+<p align="center">
+  <img src="docs/assets/logo-card.png" alt="bridgex" width="360">
+</p>
 
-Self-hosted tunnels: expose a service on your laptop at `https://name.your-domain.com`
-(HTTP/HTTPS) or on a public TCP port, through a server you control. Written in Rust on
-tokio, no `unsafe`.
+<p align="center"><b>Self-hosted tunnels in Rust.</b> Put a service on your laptop at
+<code>https://name.your-domain.com</code> or on a public TCP port, through a server you control.</p>
 
-> **Inspired by [jprq](https://github.com/azimjohn/jprq); clean-room implementation.**
-> Only the general idea (an ngrok-style tunnel) was taken. jprq's source was not copied,
-> and the wire protocol is not compatible with it.
+<p align="center">
+  <a href="https://github.com/bakhod1r/bridgex/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/bakhod1r/bridgex/actions/workflows/ci.yml/badge.svg"></a>
+  <a href="https://github.com/bakhod1r/bridgex/releases"><img alt="release" src="https://img.shields.io/github/v/release/bakhod1r/bridgex?include_prereleases"></a>
+  <a href="LICENSE"><img alt="license" src="https://img.shields.io/badge/license-MIT-blue"></a>
+  <img alt="unsafe forbidden" src="https://img.shields.io/badge/unsafe-forbidden-success">
+  <a href="https://bakhod1r.github.io/bridgex/"><img alt="docs" src="https://img.shields.io/badge/site-bridgex-orange"></a>
+</p>
+
+## Features
+
+- **HTTP and raw TCP tunnels**: subdomains, WebSocket upgrades, any TCP protocol (SSH, databases).
+- **Encrypted by default**: control and data channels use TLS (rustls); tokens never cross the network in plaintext.
+- **One static binary per side**, no database: tokens live in a file, state lives in memory.
+- **Safe to run in public**: per-user and per-tunnel limits, timeouts, per-IP rate limits, trusted-proxy aware `X-Forwarded-*`.
+- **Operable**: Prometheus `/metrics`, `/healthz`, graceful shutdown with drain, systemd unit, rollback-on-failure deploys.
+- **Request inspector** (`bridgex-debug`) to see every request that goes through a tunnel.
+- **Auth**: token file or GitHub login with allow-lists.
+
+## 30-second start
+
+```sh
+brew install bakhod1r/bridgex/bridgex
+bridgex --server tunnel.example.com:4321 auth <TOKEN>
+bridgex --server tunnel.example.com:4321 http 3000 -s myapp     # https://myapp.tunnel.example.com
+```
+
+Details for running your own server are below.
 
 ## How it works
 
@@ -76,6 +101,23 @@ Server image: `docker pull ghcr.io/bakhod1r/bridgex-server`.
 Open the firewall for `80`/`443`, `4321`, and the private (`20000-29999`) and public TCP
 (`30000-39999`) port ranges. Docker: see `docker-compose.example.yml` (host networking,
 container name `bridgex`) and `config/server.docker.toml`.
+
+#### Run it under systemd
+
+`deploy/systemd/bridgex.service` runs the static `bridgex-server` binary as an unprivileged
+`bridgex` user with a hardened sandbox (`NoNewPrivileges`, no capabilities, read-only
+filesystem, syscall filter). Layout used by the deploy script: `/opt/bridgex/{server.toml,tokens.toml,tls/}`
+and `/opt/bridgex/bin/bridgex-server` (symlink into `/opt/bridgex/releases/<version>/`).
+
+```sh
+sudo useradd --system --no-create-home --shell /usr/sbin/nologin bridgex
+sudo install -m 644 deploy/systemd/bridgex.service /etc/systemd/system/
+sudo systemctl enable --now bridgex
+```
+
+`deploy/bridgex-deploy` installs a new release from a `tar.gz` on stdin, restarts the unit,
+waits for `/healthz` and rolls back on failure; the release workflow calls it over a
+forced-command SSH key on `v*` tags.
 
 #### Behind an nginx edge proxy
 

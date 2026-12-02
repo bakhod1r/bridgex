@@ -4,6 +4,12 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>bridgex: self-hosted tunnels in Rust</title>
+<link rel="icon" type="image/png" href="assets/favicon.png">
+<link rel="apple-touch-icon" href="assets/apple-touch-icon.png">
+<meta property="og:title" content="bridgex">
+<meta property="og:description" content="Self-hosted tunnels in Rust: expose local HTTP and TCP services on your own domain.">
+<meta property="og:image" content="https://bakhod1r.github.io/bridgex/assets/social-preview.png">
+<meta name="twitter:card" content="summary_large_image">
 <meta name="description" content="Expose local HTTP and TCP services on your own domain. TLS everywhere, one static binary, no database.">
 <style>
   :root { color-scheme: light dark; --bg:#fbfbfa; --fg:#171717; --mut:#5f6368; --line:#e3e3e0; --acc:#b34a1a; --code:#f1f0ec; }
@@ -22,12 +28,15 @@
   .cta a { display:inline-block; margin:0 10px 8px 0; padding:8px 16px; border:1px solid var(--acc); border-radius:8px; text-decoration:none; }
   .cta a.primary { background:var(--acc); color:#fff; }
   table { border-collapse:collapse; width:100%; font-size:.95rem; } td,th { text-align:left; padding:7px 10px; border-bottom:1px solid var(--line); }
+  .logo { max-width:100%; height:auto; border-radius:14px; display:block; }
+  .sr { position:absolute; width:1px; height:1px; overflow:hidden; clip:rect(0 0 0 0); }
   footer { margin-top:56px; color:var(--mut); font-size:.9rem; }
 </style>
 </head>
 <body>
 <main>
-  <h1>bridgex</h1>
+  <p><img class="logo" src="assets/logo-card.png" alt="bridgex" width="300" height="150"></p>
+  <h1 class="sr">bridgex</h1>
   <p class="lead">Expose a local HTTP or TCP service on your own domain. TLS everywhere, one static Rust binary, no database.</p>
   <p class="cta">
     <a class="primary" href="https://github.com/bakhod1r/bridgex/releases">Download</a>
@@ -71,7 +80,7 @@ bridgex tcp 22                             # tunnel.example.com:41xxx</code></pr
     <tr><td>Windows</td><td>x86_64 (client)</td></tr>
   </table>
 
-  <footer>MIT licensed. Inspired by <a href="https://github.com/azimjohn/jprq">jprq</a>; clean-room implementation, no code copied.</footer>
+  <footer>MIT licensed.</footer>
 </main>
 </body>
 </html>

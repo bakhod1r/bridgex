@@ -151,7 +151,7 @@ async fn run(stream: PublicStream, peer: SocketAddr, sh: &Arc<Shared>) -> Result
             protocol: tunnel.protocol,
             public_port: tunnel.public_port,
             private_port: tunnel.private_port,
-            tls: sh.https_port.is_some() && tunnel.protocol == Protocol::Http,
+            tls: sh.cfg.public_https_enabled() && tunnel.protocol == Protocol::Http,
         },
     )
     .await?;

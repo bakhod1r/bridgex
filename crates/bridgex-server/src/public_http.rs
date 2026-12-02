@@ -11,6 +11,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::time::{sleep, timeout};
 use tokio_rustls::TlsAcceptor;
 
+use crate::cidr::Cidr;
 use crate::metrics::PublicResult;
 use crate::pending::{self, PendingConn};
 use crate::tls::PublicStream;
@@ -183,25 +184,95 @@ struct Upstream {
     host: Option<String>,
 }
 
-/// Rewrite only the head. Every client `X-Forwarded-*` line is removed and our own are
-/// appended. When `trusted` (the peer is a configured reverse proxy) the removed values are
-/// not discarded but honored: the peer address is appended to the `X-Forwarded-For` chain,
-/// and the proxy's `Proto`/`Host` win over what this listener saw. The body prefix after the
-/// head is passed through untouched.
-fn inject_forwarded(head: &Head, peer: IpAddr, proto: &str, trusted: bool) -> Bytes {
+/// A request head after proxy-aware rewriting.
+struct Rewritten {
+    /// Head (rewritten) plus the untouched body prefix.
+    bytes: Bytes,
+    /// Visitor address: the right-most `X-Forwarded-For` hop outside `trusted_proxies` when the
+    /// peer is a trusted proxy, otherwise the peer itself.
+    client_ip: IpAddr,
+}
+
+fn header_name_is(name: &[u8], want: &str) -> bool {
+    name.trim_ascii().eq_ignore_ascii_case(want.as_bytes())
+}
+
+/// Whether the head asks for a protocol upgrade: an `Upgrade` header plus a `Connection`
+/// header listing the `upgrade` token.
+fn wants_upgrade(lines: &[u8]) -> bool {
+    let (mut upgrade, mut connection) = (false, false);
+    for line in lines.split(|&b| b == b'\n').skip(1) {
+        let Some(colon) = line.iter().position(|&b| b == b':') else {
+            continue;
+        };
+        let (name, value) = (&line[..colon], &line[colon + 1..]);
+        if header_name_is(name, "upgrade") {
+            upgrade |= !value.trim_ascii().is_empty();
+        } else if header_name_is(name, "connection") {
+            connection |= value
+                .split(|&b| b == b',')
+                .any(|t| t.trim_ascii().eq_ignore_ascii_case(b"upgrade"));
+        }
+    }
+    upgrade && connection
+}
+
+/// Right-most hop of `chain` (peer last) that is not a trusted proxy; `peer` if none parses.
+fn visitor_ip(chain: &[String], peer: IpAddr, proxies: &[Cidr]) -> IpAddr {
+    for hop in chain.iter().flat_map(|v| v.split(',')).rev() {
+        let Ok(ip) = hop.trim().parse::<IpAddr>() else {
+            break;
+        };
+        if !proxies.iter().any(|c| c.contains(ip)) {
+            return ip;
+        }
+    }
+    peer
+}
+
+/// Rewrite only the head; the body prefix after it is passed through untouched.
+///
+/// With `inject`, every client `X-Forwarded-*` line is removed and our own are appended. When
+/// the peer is inside `proxies` (a configured reverse proxy) the removed values are honored:
+/// the peer address is appended to the `X-Forwarded-For` chain and the proxy's `Proto`/`Host`
+/// win over what this listener saw.
+///
+/// For a trusted peer the head also gets `Connection: close` (unless it is an upgrade), so a
+/// proxy can never reuse one spliced connection for requests that belong to other tunnels.
+fn rewrite_head(
+    head: &Head,
+    peer: IpAddr,
+    proto: &str,
+    proxies: &[Cidr],
+    inject: bool,
+) -> Rewritten {
+    let trusted = proxies.iter().any(|c| c.contains(peer));
+    if !trusted && !inject {
+        return Rewritten {
+            bytes: head.bytes.clone(),
+            client_ip: peer,
+        };
+    }
     let (h, rest) = head.bytes.split_at(head.head_len);
     // `h` ends with the blank line; httparse guarantees a well-formed head with CRLF endings
     // (a bare-LF head would simply be passed through with our lines appended before the end).
     let body_start = h.strip_suffix(b"\r\n").unwrap_or(h);
+    let force_close = trusted && !wants_upgrade(body_start);
     let mut out = Vec::with_capacity(h.len() + 128 + rest.len());
     let mut prior = Upstream::default();
     for (i, line) in body_start.split_inclusive(|&b| b == b'\n').enumerate() {
         let (name, value) = line.split_at(line.iter().position(|&b| b == b':').unwrap_or(0));
+        if i > 0 && force_close && header_name_is(name, "connection") {
+            continue;
+        }
         let kind = if i > 0 { classify(name) } else { None };
         let Some(kind) = kind else {
             out.extend_from_slice(line);
             continue;
         };
+        if !inject {
+            out.extend_from_slice(line);
+        }
         let Some(value) = clean(value.strip_prefix(b":").unwrap_or(value)).filter(|_| trusted)
         else {
             continue;
@@ -219,18 +290,32 @@ fn inject_forwarded(head: &Head, peer: IpAddr, proto: &str, trusted: bool) -> By
             }
         }
     }
-    prior.chain.push(peer.to_string());
-    let proto = prior.proto.as_deref().unwrap_or(proto);
-    let host = prior.host.as_deref().unwrap_or(&head.raw_host);
-    out.extend_from_slice(
-        format!(
-            "X-Forwarded-For: {}\r\nX-Forwarded-Proto: {proto}\r\nX-Forwarded-Host: {host}\r\n\r\n",
-            prior.chain.join(", ")
-        )
-        .as_bytes(),
-    );
+    let client_ip = if trusted {
+        visitor_ip(&prior.chain, peer, proxies)
+    } else {
+        peer
+    };
+    if force_close {
+        out.extend_from_slice(b"Connection: close\r\n");
+    }
+    if inject {
+        prior.chain.push(peer.to_string());
+        let proto = prior.proto.as_deref().unwrap_or(proto);
+        let host = prior.host.as_deref().unwrap_or(&head.raw_host);
+        out.extend_from_slice(
+            format!(
+                "X-Forwarded-For: {}\r\nX-Forwarded-Proto: {proto}\r\nX-Forwarded-Host: {host}\r\n",
+                prior.chain.join(", ")
+            )
+            .as_bytes(),
+        );
+    }
+    out.extend_from_slice(b"\r\n");
     out.extend_from_slice(rest);
-    Bytes::from(out)
+    Rewritten {
+        bytes: Bytes::from(out),
+        client_ip,
+    }
 }
 
 pub(crate) fn response(status: u16, reason: &str, body: &str, extra: &str) -> Bytes {
@@ -382,13 +467,16 @@ async fn handle(sock: TcpStream, peer: SocketAddr, sh: Arc<Shared>, tls: Option<
         return reject(sock, &r).await;
     };
 
-    let bytes = if sh.cfg.forwarded_headers {
-        let proto = if tls.is_some() { "https" } else { "http" };
-        let trusted = sh.cfg.trusted_proxies.iter().any(|c| c.contains(peer.ip()));
-        inject_forwarded(&head, peer.ip(), proto, trusted)
-    } else {
-        head.bytes
-    };
+    let proto = if tls.is_some() { "https" } else { "http" };
+    let Rewritten { bytes, client_ip } = rewrite_head(
+        &head,
+        peer.ip(),
+        proto,
+        &sh.cfg.trusted_proxies,
+        sh.cfg.forwarded_headers,
+    );
+    let visitor = SocketAddr::new(client_ip, peer.port());
+    tracing::debug!(%peer, client_ip = %visitor.ip(), host = %tunnel.hostname, "public connection admitted");
     let conn = PendingConn::new(
         &tunnel,
         sock,
@@ -397,7 +485,7 @@ async fn handle(sock: TcpStream, peer: SocketAddr, sh: Arc<Shared>, tls: Option<
         Some(gateway_timeout()),
         &sh.metrics,
     );
-    if let Err(p) = pending::submit(&sh, &tunnel, peer, conn, limits.pending_timeout()) {
+    if let Err(p) = pending::submit(&sh, &tunnel, visitor, conn, limits.pending_timeout()) {
         sh.metrics
             .public_conn(Protocol::Http, PublicResult::Rejected);
         // Control channel full or closed: fail fast instead of waiting for the reaper.
@@ -415,6 +503,88 @@ async fn handle(sock: TcpStream, peer: SocketAddr, sh: Arc<Shared>, tls: Option<
 mod tests {
     use super::*;
     use tokio::io::{duplex, AsyncWriteExt};
+
+    fn proxies() -> Vec<Cidr> {
+        ["127.0.0.1/32", "::1/128", "10.0.0.0/8"]
+            .iter()
+            .map(|c| c.parse().unwrap())
+            .collect()
+    }
+
+    async fn head_of(raw: &[u8]) -> Head {
+        let (mut a, mut b) = duplex(4096);
+        a.write_all(raw).await.unwrap();
+        read_head(&mut b, 16384).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn client_ip_is_rightmost_untrusted_hop_for_trusted_peers_only() {
+        let raw = b"GET / HTTP/1.1\r\nHost: a.test\r\nX-Forwarded-For: 198.51.100.4, 10.0.0.2\r\n\r\n";
+        let head = head_of(raw).await;
+        let ip = |peer: &str, inject| {
+            rewrite_head(&head, peer.parse().unwrap(), "http", &proxies(), inject).client_ip
+        };
+        let want: IpAddr = "198.51.100.4".parse().unwrap();
+        assert_eq!(ip("127.0.0.1", true), want);
+        assert_eq!(ip("127.0.0.1", false), want);
+        // Spoofed XFF from an untrusted peer is ignored.
+        let spoof: IpAddr = "203.0.113.9".parse().unwrap();
+        assert_eq!(ip("203.0.113.9", true), spoof);
+        assert_eq!(ip("203.0.113.9", false), spoof);
+        // A spoofed left-most hop does not win over the right-most untrusted one.
+        let raw = b"GET / HTTP/1.1\r\nHost: a.test\r\nX-Forwarded-For: 6.6.6.6, 198.51.100.4\r\n\
+            X-Forwarded-For: 10.0.0.2\r\n\r\n";
+        let r = rewrite_head(&head_of(raw).await, "127.0.0.1".parse().unwrap(), "http", &proxies(), true);
+        assert_eq!(r.client_ip, want);
+        // All hops trusted, junk, or absent: fall back to the peer.
+        for xff in ["10.0.0.2", "unknown", ""] {
+            let raw = format!("GET / HTTP/1.1\r\nHost: a.test\r\nX-Forwarded-For: {xff}\r\n\r\n");
+            let r = rewrite_head(
+                &head_of(raw.as_bytes()).await,
+                "127.0.0.1".parse().unwrap(),
+                "http",
+                &proxies(),
+                true,
+            );
+            assert_eq!(r.client_ip, "127.0.0.1".parse::<IpAddr>().unwrap(), "{xff:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn trusted_proxy_head_is_forced_to_connection_close() {
+        let rewrite = |raw: &'static [u8], peer: &str, inject| async move {
+            let head = head_of(raw).await;
+            let out = rewrite_head(&head, peer.parse().unwrap(), "http", &proxies(), inject).bytes;
+            String::from_utf8(out.to_vec()).unwrap()
+        };
+        let raw: &[u8] = b"POST / HTTP/1.1\r\nHost: a.test\r\nConnection: keep-alive\r\nKeep-Alive: 5\r\n\
+            connection: TE\r\n\r\nBODY";
+        for inject in [true, false] {
+            let text = rewrite(raw, "127.0.0.1", inject).await;
+            assert_eq!(text.matches("onnection:").count(), 1, "{text}");
+            assert!(text.contains("Connection: close\r\n"), "{text}");
+            assert!(!text.contains("keep-alive"), "{text}");
+            assert!(text.ends_with("\r\n\r\nBODY"), "{text}");
+        }
+        // No Connection header at all still gets close.
+        let text = rewrite(b"GET / HTTP/1.1\r\nHost: a.test\r\n\r\n", "10.1.2.3", true).await;
+        assert!(text.contains("Connection: close\r\n"), "{text}");
+        // WebSocket upgrade keeps its Connection header untouched.
+        let ws: &[u8] = b"GET /ws HTTP/1.1\r\nHost: a.test\r\nUpgrade: websocket\r\n\
+            Connection: keep-alive, Upgrade\r\n\r\n";
+        let text = rewrite(ws, "127.0.0.1", true).await;
+        assert!(text.contains("Connection: keep-alive, Upgrade\r\n"), "{text}");
+        assert!(!text.contains("Connection: close"), "{text}");
+        // `Upgrade` without a matching `Connection` token is not an upgrade.
+        let bogus: &[u8] = b"GET / HTTP/1.1\r\nHost: a.test\r\nUpgrade: websocket\r\n\r\n";
+        assert!(rewrite(bogus, "127.0.0.1", true).await.contains("Connection: close"));
+        // Untrusted peers keep their Connection header.
+        let text = rewrite(raw, "203.0.113.9", true).await;
+        assert!(text.contains("Connection: keep-alive\r\n"), "{text}");
+        assert!(!text.contains("Connection: close"), "{text}");
+        // Untrusted with injection off: head is byte-identical.
+        assert_eq!(rewrite(raw, "203.0.113.9", false).await.as_bytes(), raw);
+    }
 
     #[test]
     fn host_extraction_table() {
@@ -484,7 +654,7 @@ mod tests {
         let (mut a, mut b) = duplex(1024);
         a.write_all(raw).await.unwrap();
         let head = read_head(&mut b, 16384).await.unwrap();
-        let out = inject_forwarded(&head, "203.0.113.9".parse().unwrap(), "https", false);
+        let out = rewrite_head(&head, "203.0.113.9".parse().unwrap(), "https", &[], true).bytes;
         let text = String::from_utf8(out.to_vec()).unwrap();
         assert_eq!(
             text,
@@ -501,10 +671,10 @@ mod tests {
         let (mut a, mut b) = duplex(1024);
         a.write_all(raw).await.unwrap();
         let head = read_head(&mut b, 16384).await.unwrap();
-        let out = inject_forwarded(&head, "127.0.0.1".parse().unwrap(), "http", true);
+        let out = rewrite_head(&head, "127.0.0.1".parse().unwrap(), "http", &proxies(), true).bytes;
         assert_eq!(
             String::from_utf8(out.to_vec()).unwrap(),
-            "GET / HTTP/1.1\r\nHost: 127.0.0.1:8081\r\nAccept: */*\r\n\
+            "GET / HTTP/1.1\r\nHost: 127.0.0.1:8081\r\nAccept: */*\r\nConnection: close\r\n\
              X-Forwarded-For: 198.51.100.4, 10.0.0.2, 127.0.0.1\r\nX-Forwarded-Proto: https\r\n\
              X-Forwarded-Host: app.example.com\r\n\r\n"
         );
@@ -515,7 +685,9 @@ mod tests {
         a.write_all(raw).await.unwrap();
         let head = read_head(&mut b, 16384).await.unwrap();
         let text = String::from_utf8(
-            inject_forwarded(&head, "::1".parse().unwrap(), "http", true).to_vec(),
+            rewrite_head(&head, "::1".parse().unwrap(), "http", &proxies(), true)
+                .bytes
+                .to_vec(),
         )
         .unwrap();
         assert!(text.contains("X-Forwarded-For: ::1\r\n"), "{text}");

@@ -71,6 +71,8 @@ pub(crate) struct Shared {
     pub internal_tls: Option<TlsAcceptor>,
     pub metrics: Arc<Metrics>,
     pub control_limiter: RateLimiter,
+    /// Swaps the TLS certificate in place; `None` without `tls_cert`.
+    pub tls_reloader: Option<tls::CertReloader>,
 }
 
 /// A started server with its bound addresses.
@@ -113,6 +115,7 @@ pub async fn start(
         (Some(cert), Some(key)) => Some(tls::load_acceptors(cert, key).await?),
         _ => None,
     };
+    let tls_reloader = acceptors.as_ref().map(|a| a.reloader.clone());
     let internal_tls = acceptors
         .as_ref()
         .filter(|_| cfg.control_tls_enabled())
@@ -155,6 +158,7 @@ pub async fn start(
         public_ports: PortAllocator::new(pub_lo, pub_hi),
         tunnels_per_user: cfg.limits.tunnels_per_user,
         conns_per_tunnel: cfg.limits.conns_per_tunnel,
+        unpaired_per_tunnel: cfg.limits.unpaired_cap(),
     });
     let control_per_min = cfg.limits.control_conns_per_min;
     let sh = Arc::new(Shared {
@@ -168,7 +172,13 @@ pub async fn start(
         internal_tls,
         metrics: Arc::new(Metrics::new()),
         control_limiter: RateLimiter::new(control_per_min),
+        tls_reloader,
     });
+    if let (Some(reloader), secs @ 1..) = (&sh.tls_reloader, sh.cfg.tls_reload_secs) {
+        let (reloader, stop) = (reloader.clone(), sh.shutdown.clone());
+        sh.tracker
+            .spawn(reloader.watch(Duration::from_secs(secs), stop));
+    }
     let admin_stop = CancellationToken::new();
     let admin_tasks = TaskTracker::new();
     if let Some(listener) = admin {
@@ -242,6 +252,56 @@ async fn sweep_limiter(sh: Arc<Shared>) {
 }
 
 impl RunningServer {
+    /// Re-read `tls_cert` / `tls_key` and serve the new certificate to every new TLS
+    /// connection (control, data and HTTPS). Established connections are untouched. On failure
+    /// the previous certificate stays active. A no-op without TLS configured.
+    pub async fn reload_tls(&self) -> Result<(), tls::TlsError> {
+        let Some(reloader) = &self.sh.tls_reloader else {
+            return Ok(());
+        };
+        match reloader.reload().await {
+            Ok(()) => {
+                tracing::info!("tls certificate reloaded");
+                Ok(())
+            }
+            Err(e) => {
+                tracing::error!(error = %e, "tls certificate reload failed; keeping previous certificate");
+                Err(e)
+            }
+        }
+    }
+
+    /// Reload the certificate on every `SIGHUP` until shutdown. The handler is registered
+    /// before this returns, so a signal sent right afterwards is not lost.
+    pub fn spawn_sighup_tls_reload(self: &Arc<Self>) -> io::Result<()> {
+        #[cfg(unix)]
+        {
+            use tokio::signal::unix::{signal, SignalKind};
+            if self.sh.tls_reloader.is_none() {
+                return Ok(());
+            }
+            let mut hup = signal(SignalKind::hangup())?;
+            let this = Arc::clone(self);
+            tokio::spawn(async move {
+                loop {
+                    tokio::select! {
+                        () = this.sh.shutdown.cancelled() => return,
+                        got = hup.recv() => {
+                            if got.is_none() {
+                                return;
+                            }
+                            // Failure is already logged by `reload_tls`.
+                            let _ = this.reload_tls().await;
+                        }
+                    }
+                }
+            });
+        }
+        #[cfg(not(unix))]
+        let _ = self;
+        Ok(())
+    }
+
     /// Current Prometheus text exposition (same bytes `/metrics` serves).
     pub fn render_metrics(&self) -> Vec<u8> {
         self.sh.metrics.render()
@@ -292,6 +352,8 @@ pub async fn run(cfg: Config, shutdown: CancellationToken) -> Result<(), ServerE
         tracing::info!("github authentication enabled");
     }
     let auth = Arc::new(ChainAuth::new(backends));
-    start(cfg, auth, shutdown).await?.wait().await;
+    let server = Arc::new(start(cfg, auth, shutdown).await?);
+    server.spawn_sighup_tls_reload().map_err(ServerError::Signal)?;
+    server.wait().await;
     Ok(())
 }

@@ -9,6 +9,29 @@ use prometheus::{
 
 const PROTOCOLS: [Protocol; 2] = [Protocol::Http, Protocol::Tcp];
 
+/// Why a private-port (data) socket was turned away.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DataReject {
+    /// Per-tunnel cap on unpaired sockets reached.
+    Cap,
+    /// TLS handshake plus `Pair` frame did not arrive in time.
+    Timeout,
+    /// Handshake failed, frame malformed, or the pair ids matched nothing.
+    BadPair,
+}
+
+impl DataReject {
+    const ALL: [Self; 3] = [Self::Cap, Self::Timeout, Self::BadPair];
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Cap => "cap",
+            Self::Timeout => "timeout",
+            Self::BadPair => "bad_pair",
+        }
+    }
+}
+
 /// Outcome of one public connection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PublicResult {
@@ -62,6 +85,7 @@ pub struct Metrics {
     bytes_out: IntCounter,
     pair_latency: Histogram,
     auth_failures: IntCounter,
+    data_rejected: IntCounterVec,
 }
 
 impl Metrics {
@@ -117,6 +141,15 @@ impl Metrics {
         )
         .expect("static metric");
 
+        let data_rejected = IntCounterVec::new(
+            Opts::new(
+                "bridgex_data_conns_rejected_total",
+                "Private-port sockets rejected before pairing, by reason.",
+            ),
+            &["reason"],
+        )
+        .expect("static metric");
+
         registry
             .register(Box::new(tunnels.clone()))
             .and_then(|()| registry.register(Box::new(control_conns.clone())))
@@ -125,6 +158,7 @@ impl Metrics {
             .and_then(|()| registry.register(Box::new(bytes.clone())))
             .and_then(|()| registry.register(Box::new(pair_latency.clone())))
             .and_then(|()| registry.register(Box::new(auth_failures.clone())))
+            .and_then(|()| registry.register(Box::new(data_rejected.clone())))
             .expect("metrics registered once");
 
         for p in PROTOCOLS {
@@ -132,6 +166,9 @@ impl Metrics {
             for r in PublicResult::ALL {
                 public_conns.with_label_values(&[proto_label(p), r.label()]);
             }
+        }
+        for r in DataReject::ALL {
+            data_rejected.with_label_values(&[r.label()]);
         }
         Self {
             registry,
@@ -143,6 +180,7 @@ impl Metrics {
             bytes_out: bytes.with_label_values(&["out"]),
             pair_latency,
             auth_failures,
+            data_rejected,
         }
     }
 
@@ -157,6 +195,12 @@ impl Metrics {
     pub fn public_conn(&self, protocol: Protocol, result: PublicResult) {
         self.public_conns
             .with_label_values(&[proto_label(protocol), result.label()])
+            .inc();
+    }
+
+    pub fn data_rejected(&self, reason: DataReject) {
+        self.data_rejected
+            .with_label_values(&[reason.label()])
             .inc();
     }
 
@@ -235,6 +279,9 @@ mod tests {
             "bridgex_bytes_total{direction=\"in\"} 0",
             "bridgex_pair_latency_seconds_count 0",
             "bridgex_auth_failures_total 0",
+            "bridgex_data_conns_rejected_total{reason=\"cap\"} 0",
+            "bridgex_data_conns_rejected_total{reason=\"timeout\"} 0",
+            "bridgex_data_conns_rejected_total{reason=\"bad_pair\"} 0",
         ] {
             assert!(text.contains(name), "missing {name}\n{text}");
         }

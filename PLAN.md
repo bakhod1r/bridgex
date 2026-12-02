@@ -1,6 +1,6 @@
 # bridgex — Implementation Plan
 
-Clean-room Rust (tokio) reimplementation of the *idea* behind jprq (ngrok-like tunnel).
+Rust (tokio) self-hosted tunnel (ngrok-like).
 Upstream has no license: **read for concepts only, never copy code, names of internals, or structure verbatim.**
 
 - Repo: `bakhod1r/bridgex`
@@ -462,4 +462,3 @@ Acceptance:
 - HTTP/2 or WebSocket-aware routing beyond raw TCP splice (WebSockets work because splice is byte-level).
 - Multiplexing streams over the control conn (each public conn = one data conn, like upstream). Revisit with `yamux`-style mux in v2.
 - Web dashboard / request inspector (could build on `bridgex-debug` later).
-- gob/jprq wire compatibility.

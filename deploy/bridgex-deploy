@@ -1,23 +1,25 @@
 #!/bin/bash
 # Installed at /usr/local/sbin/bridgex-deploy (root). Called via sudo by the CD wrapper.
-# Reads a `docker save` tarball on stdin, loads it, swaps the container, health-checks, rolls back on failure.
+# Reads a .tar.gz on stdin that contains the `bridgex-server` binary, installs it as a new
+# release, switches the symlink, restarts the systemd unit, health-checks, and rolls back on failure.
 set -euo pipefail
 tag="${1:-}"
 [[ "$tag" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9.]+)?$ ]] || { echo "invalid tag" >&2; exit 2; }
-IMG="ghcr.io/bakhod1r/bridgex-server:${tag}"
-NAME=bridgex
 BASE=/opt/bridgex
+REL="$BASE/releases/$tag"
+LINK="$BASE/bin/bridgex-server"
 
-docker load >/dev/null
-docker image inspect "$IMG" >/dev/null || { echo "image $IMG not in tarball" >&2; exit 3; }
+install -d -m 755 "$REL" "$BASE/bin"
+tar -xzf - -C "$REL" --no-same-owner --no-same-permissions bridgex-server
+chmod 755 "$REL/bridgex-server"
+chown -R root:root "$REL"
+"$REL/bridgex-server" --help >/dev/null 2>&1 || { echo "binary does not run" >&2; exit 3; }
 
-run() {
-  docker run -d --name "$NAME" --restart unless-stopped --network host --read-only \
-    --cap-drop ALL --security-opt no-new-privileges:true \
-    -v "$BASE/server.toml":/etc/bridgex/server.toml:ro \
-    -v "$BASE/tokens.toml":/etc/bridgex/tokens.toml:ro \
-    -v "$BASE/tls":/etc/bridgex/tls:ro "$1" >/dev/null
-}
+prev=""
+[ -L "$LINK" ] && prev="$(readlink "$LINK")"
+ln -sfn "$REL/bridgex-server" "$LINK"
+systemctl restart bridgex
+
 healthy() {
   for _ in $(seq 1 30); do
     [ "$(curl -s -m2 http://127.0.0.1:9090/healthz || true)" = ok ] && return 0
@@ -25,26 +27,14 @@ healthy() {
   done
   return 1
 }
-
-docker rm -f bridgex-prev >/dev/null 2>&1 || true
-if docker inspect "$NAME" >/dev/null 2>&1; then
-  docker update --restart=no "$NAME" >/dev/null
-  docker stop "$NAME" >/dev/null
-  docker rename "$NAME" bridgex-prev
-fi
-run "$IMG"
 if healthy; then
-  docker rm -f bridgex-prev >/dev/null 2>&1 || true
-  docker image prune -f >/dev/null
-  echo "deployed $IMG"
+  echo "deployed $tag"
 else
   echo "health check failed, rolling back" >&2
-  docker logs --tail 30 "$NAME" >&2 || true
-  docker rm -f "$NAME" >/dev/null 2>&1 || true
-  if docker inspect bridgex-prev >/dev/null 2>&1; then
-    docker rename bridgex-prev "$NAME"
-    docker update --restart=unless-stopped "$NAME" >/dev/null
-    docker start "$NAME" >/dev/null
+  journalctl -u bridgex -n 30 --no-pager >&2 || true
+  if [ -n "$prev" ]; then
+    ln -sfn "$prev" "$LINK"
+    systemctl restart bridgex
   fi
   exit 1
 fi

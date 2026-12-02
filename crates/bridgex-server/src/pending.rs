@@ -54,14 +54,15 @@ impl PendingConn {
     }
 }
 
-/// Park `conn`, start its reaper and announce it to the client.
+/// Park `conn`, start its reaper and announce it to the client. `visitor` is the real peer
+/// address (behind a trusted proxy: the forwarded one).
 ///
 /// If the control queue cannot take the announcement the connection is handed back (already
 /// unregistered) so the caller can answer the public peer.
 pub(crate) fn submit(
     sh: &Shared,
     tunnel: &Arc<Tunnel>,
-    peer: SocketAddr,
+    visitor: SocketAddr,
     conn: PendingConn,
     after: Duration,
 ) -> Result<(), Box<PendingConn>> {
@@ -70,8 +71,8 @@ pub(crate) fn submit(
     spawn_reaper(sh, Arc::clone(tunnel), conn_id, done, after);
     let msg = ServerMsg::ConnectionReceived {
         conn_id,
-        client_ip: peer.ip(),
-        client_port: peer.port(),
+        client_ip: visitor.ip(),
+        client_port: visitor.port(),
     };
     if tunnel.control_tx.try_send(msg).is_ok() {
         return Ok(());

@@ -1,0 +1,21 @@
+name: Bug report
+description: Something does not work as expected
+labels: [bug]
+body:
+  - type: input
+    id: version
+    attributes: { label: Version (bridgex --version), placeholder: "0.1.0" }
+    validations: { required: true }
+  - type: dropdown
+    id: part
+    attributes:
+      label: Component
+      options: [client, server, inspector (bridgex-debug), deploy / Docker, docs]
+    validations: { required: true }
+  - type: textarea
+    id: what
+    attributes: { label: What happened, description: Include what you expected and the exact command. }
+    validations: { required: true }
+  - type: textarea
+    id: logs
+    attributes: { label: Logs (remove tokens!), render: shell }

@@ -36,6 +36,10 @@ pub struct Limits {
     pub idle_timeout_secs: u64,
     /// Control connections allowed per client IP per minute; `0` disables the limit.
     pub control_conns_per_min: u32,
+    /// Accepted private-port sockets per tunnel that have not paired yet (TLS handshake and
+    /// `Pair` read included). Over the cap a socket is closed at once. Default: twice
+    /// `conns_per_tunnel`.
+    pub unpaired_data_conns_per_tunnel: Option<usize>,
 }
 
 impl Default for Limits {
@@ -51,6 +55,7 @@ impl Default for Limits {
             shutdown_grace_secs: 30,
             idle_timeout_secs: 600,
             control_conns_per_min: 10,
+            unpaired_data_conns_per_tunnel: None,
         }
     }
 }
@@ -79,6 +84,12 @@ impl Limits {
 
     pub fn idle_timeout(&self) -> Duration {
         Duration::from_secs(self.idle_timeout_secs)
+    }
+
+    /// Effective cap on unpaired data sockets per tunnel.
+    pub fn unpaired_cap(&self) -> usize {
+        self.unpaired_data_conns_per_tunnel
+            .unwrap_or_else(|| self.conns_per_tunnel.saturating_mul(2))
     }
 }
 
@@ -164,6 +175,15 @@ pub struct Config {
     /// PEM private key matching `tls_cert`.
     #[serde(default)]
     pub tls_key: Option<PathBuf>,
+    /// Poll the certificate and key files this often (seconds) and reload on change; `0`
+    /// disables polling (reload then happens on `SIGHUP` only).
+    #[serde(default)]
+    pub tls_reload_secs: u64,
+    /// Whether tunnel hostnames are served over HTTPS (reported to clients as
+    /// `TunnelOpened.tls`). Defaults to `https_addr.is_some()`; set `true` when a
+    /// TLS-terminating proxy such as nginx sits in front.
+    #[serde(default)]
+    pub public_https: Option<bool>,
     /// Answer plain-HTTP requests with a 308 to HTTPS (needs `https_addr`).
     #[serde(default)]
     pub http_redirect: bool,
@@ -251,6 +271,8 @@ impl Config {
             https_addr: None,
             tls_cert: None,
             tls_key: None,
+            tls_reload_secs: 0,
+            public_https: None,
             http_redirect: false,
             control_tls: None,
             trusted_proxies: Vec::new(),
@@ -265,6 +287,11 @@ impl Config {
             limits: Limits::default(),
             github: GithubConfig::default(),
         }
+    }
+
+    /// Whether clients should advertise `https://` URLs for HTTP tunnels.
+    pub fn public_https_enabled(&self) -> bool {
+        self.public_https.unwrap_or(self.https_addr.is_some())
     }
 
     /// Whether control and data connections are TLS-wrapped.
@@ -316,6 +343,9 @@ impl Config {
         }
         if l.conns_per_tunnel == 0 || l.conns_per_tunnel > u32::MAX as usize >> 4 {
             return bad("limits.conns_per_tunnel out of range");
+        }
+        if l.unpaired_data_conns_per_tunnel == Some(0) {
+            return bad("limits.unpaired_data_conns_per_tunnel must be >= 1");
         }
         if l.heartbeat_secs == 0 || l.heartbeat_miss_limit == 0 {
             return bad("limits.heartbeat_secs and heartbeat_miss_limit must be >= 1");
@@ -376,9 +406,36 @@ mod tests {
         assert_eq!(docker.private_port_range, [40000, 40999]);
         assert_eq!(docker.public_tcp_port_range, [41000, 41999]);
         assert_eq!(docker.trusted_proxies.len(), 2);
+        assert_eq!(docker.admin_addr, Some("127.0.0.1:9090".parse().unwrap()));
+        assert!(docker.public_https_enabled());
+        assert!(docker.https_addr.is_none());
         let example: Config =
             toml::from_str(include_str!("../../../config/server.example.toml")).unwrap();
         example.validate().unwrap();
+    }
+
+    #[test]
+    fn public_https_defaults_to_https_addr_and_can_be_forced() {
+        let mut cfg = Config::new("x.dev", "t");
+        assert!(!cfg.public_https_enabled());
+        cfg.public_https = Some(true);
+        assert!(cfg.public_https_enabled());
+        cfg.public_https = None;
+        cfg.https_addr = Some("127.0.0.1:443".parse().unwrap());
+        assert!(cfg.public_https_enabled());
+        cfg.public_https = Some(false);
+        assert!(!cfg.public_https_enabled());
+    }
+
+    #[test]
+    fn unpaired_cap_defaults_to_twice_conns_per_tunnel() {
+        let mut cfg = Config::new("x.dev", "t");
+        cfg.limits.conns_per_tunnel = 5;
+        assert_eq!(cfg.limits.unpaired_cap(), 10);
+        cfg.limits.unpaired_data_conns_per_tunnel = Some(3);
+        assert_eq!(cfg.limits.unpaired_cap(), 3);
+        cfg.limits.unpaired_data_conns_per_tunnel = Some(0);
+        assert!(cfg.validate().is_err());
     }
 
     #[test]

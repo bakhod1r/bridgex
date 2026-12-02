@@ -7,7 +7,7 @@
 domain = "bridgex.example.com"
 control_addr = "0.0.0.0:4321"
 http_addr = "127.0.0.1:8081"     # only nginx may reach this
-admin_addr = "0.0.0.0:9090"      # /healthz; publish only to your orchestrator, never the internet
+admin_addr = "127.0.0.1:9090"    # /healthz + /metrics: loopback only (host networking exposes it otherwise)
 private_port_range = [40000, 40999]
 public_tcp_port_range = [41000, 41999]
 tokens_file = "/etc/bridgex/tokens.toml"
@@ -17,6 +17,9 @@ tokens_file = "/etc/bridgex/tokens.toml"
 # to true when tls_cert is set; there is no https_addr because nginx terminates HTTPS.
 tls_cert = "/etc/bridgex/tls/fullchain.pem"
 tls_key = "/etc/bridgex/tls/privkey.pem"
+
+# Tunnel hostnames are served over HTTPS by nginx, so clients must print https:// URLs.
+public_https = true
 
 # nginx connects from loopback: honor and extend its X-Forwarded-For/Proto/Host headers.
 trusted_proxies = ["127.0.0.1/32", "::1/128"]

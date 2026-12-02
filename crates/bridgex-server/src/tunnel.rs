@@ -23,6 +23,8 @@ pub struct Tunnel {
     pub control_tx: mpsc::Sender<ServerMsg>,
     pub pending: DashMap<u64, PendingConn>,
     pub conn_limit: Arc<Semaphore>,
+    /// Bounds data-port sockets that have not completed pairing yet.
+    pub unpaired_limit: Arc<Semaphore>,
     /// Stops acceptors; child of the global shutdown token.
     pub cancel: CancellationToken,
     /// Kills spliced connections; cancelled only when the tunnel is gone.

@@ -1,0 +1,44 @@
+[Unit]
+Description=bridgex tunnel server
+Documentation=https://github.com/bakhod1r/bridgex
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=bridgex
+Group=bridgex
+ExecStart=/opt/bridgex/bin/bridgex-server --config /opt/bridgex/server.toml
+ExecReload=/bin/kill -HUP $MAINPID
+Restart=always
+RestartSec=2
+LimitNOFILE=65536
+TimeoutStopSec=40
+
+# Hardening: the server only needs to bind sockets and read its config and TLS files.
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+ReadOnlyPaths=/opt/bridgex
+
+[Install]
+WantedBy=multi-user.target

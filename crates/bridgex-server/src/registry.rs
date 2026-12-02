@@ -162,6 +162,7 @@ pub struct RegistryParams<'a> {
     pub public_ports: Arc<PortAllocator>,
     pub tunnels_per_user: usize,
     pub conns_per_tunnel: usize,
+    pub unpaired_per_tunnel: usize,
 }
 
 pub struct Registry {
@@ -175,6 +176,7 @@ pub struct Registry {
     public_bind_ip: IpAddr,
     tunnels_per_user: usize,
     conns_per_tunnel: usize,
+    unpaired_per_tunnel: usize,
 }
 
 enum Resolved {
@@ -195,6 +197,7 @@ impl Registry {
             public_bind_ip: p.public_bind_ip,
             tunnels_per_user: p.tunnels_per_user,
             conns_per_tunnel: p.conns_per_tunnel,
+            unpaired_per_tunnel: p.unpaired_per_tunnel,
         })
     }
 
@@ -295,6 +298,7 @@ impl Registry {
                 control_tx: req.control_tx.clone(),
                 pending: DashMap::new(),
                 conn_limit: Arc::new(Semaphore::new(self.conns_per_tunnel)),
+                unpaired_limit: Arc::new(Semaphore::new(self.unpaired_per_tunnel)),
                 cancel: req.parent.child_token(),
                 closed: CancellationToken::new(),
             });
@@ -382,6 +386,7 @@ mod tests {
             public_ports: PortAllocator::new(0, 0),
             tunnels_per_user: limit,
             conns_per_tunnel: 4,
+            unpaired_per_tunnel: 8,
         })
     }
 
@@ -459,6 +464,7 @@ mod tests {
             public_ports: PortAllocator::new(46100, 46101),
             tunnels_per_user: 2,
             conns_per_tunnel: 4,
+            unpaired_per_tunnel: 8,
         });
         let root = CancellationToken::new();
         let mut tcp = req("a", HostRequest::Random, &root);
