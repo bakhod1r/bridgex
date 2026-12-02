@@ -15,6 +15,7 @@ use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpStream;
 use tokio::time::timeout;
+use tokio_rustls::rustls::pki_types::{pem::PemObject, CertificateDer, PrivateKeyDer};
 use tokio_rustls::rustls::{self, ServerConfig};
 use tokio_rustls::{server::TlsStream, TlsAcceptor};
 
@@ -133,19 +134,23 @@ fn acceptors_from_pem(
     cert_path: &Path,
     key_path: &Path,
 ) -> Result<Acceptors, TlsError> {
-    let read_err = |path: &Path| {
-        let path = path.to_owned();
-        move |source| TlsError::Read { path, source }
+    let read_err = |path: &Path, e: rustls::pki_types::pem::Error| TlsError::Read {
+        path: path.to_owned(),
+        source: std::io::Error::new(std::io::ErrorKind::InvalidData, e),
     };
-    let chain = rustls_pemfile::certs(&mut &*cert_pem)
+    let chain = CertificateDer::pem_slice_iter(cert_pem)
         .collect::<Result<Vec<_>, _>>()
-        .map_err(read_err(cert_path))?;
+        .map_err(|e| read_err(cert_path, e))?;
     if chain.is_empty() {
         return Err(TlsError::NoCertificate(cert_path.to_owned()));
     }
-    let key = rustls_pemfile::private_key(&mut &*key_pem)
-        .map_err(read_err(key_path))?
-        .ok_or_else(|| TlsError::NoPrivateKey(key_path.to_owned()))?;
+    let key = match PrivateKeyDer::from_pem_slice(key_pem) {
+        Ok(key) => key,
+        Err(rustls::pki_types::pem::Error::NoItemsFound) => {
+            return Err(TlsError::NoPrivateKey(key_path.to_owned()));
+        }
+        Err(e) => return Err(read_err(key_path, e)),
+    };
 
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let build = |chain, key| -> Result<ServerConfig, rustls::Error> {

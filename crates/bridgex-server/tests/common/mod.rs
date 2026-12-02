@@ -15,7 +15,7 @@ use tokio::io::{
 use tokio::net::{TcpListener, TcpStream};
 use tokio::task::JoinHandle;
 use tokio::time::timeout;
-use tokio_rustls::rustls::pki_types::ServerName;
+use tokio_rustls::rustls::pki_types::{pem::PemObject, CertificateDer, ServerName};
 use tokio_rustls::rustls::{ClientConfig, RootCertStore};
 use tokio_rustls::TlsConnector;
 use tokio_util::sync::CancellationToken;
@@ -93,7 +93,7 @@ pub struct Client {
 /// Client-side TLS trusting only `pki`'s certificate.
 pub fn connector(pki: &SelfSigned) -> TlsConnector {
     let mut roots = RootCertStore::empty();
-    for cert in rustls_pemfile::certs(&mut pki.cert_pem.as_bytes()) {
+    for cert in CertificateDer::pem_slice_iter(pki.cert_pem.as_bytes()) {
         roots.add(cert.unwrap()).unwrap();
     }
     let provider = Arc::new(tokio_rustls::rustls::crypto::ring::default_provider());

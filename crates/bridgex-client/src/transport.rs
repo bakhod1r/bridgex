@@ -9,7 +9,7 @@ use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpStream;
 use tokio::time::timeout;
-use tokio_rustls::rustls::pki_types::ServerName;
+use tokio_rustls::rustls::pki_types::{pem::PemObject, CertificateDer, ServerName};
 use tokio_rustls::rustls::{ClientConfig as TlsConfig, RootCertStore};
 use tokio_rustls::TlsConnector;
 
@@ -113,10 +113,10 @@ async fn add_ca_file(roots: &mut RootCertStore, path: &Path) -> Result<(), Clien
             source,
         })?;
     let mut added = 0usize;
-    for cert in rustls_pemfile::certs(&mut pem.as_slice()) {
-        let cert = cert.map_err(|source| ClientError::CaCert {
+    for cert in CertificateDer::pem_slice_iter(&pem) {
+        let cert = cert.map_err(|e| ClientError::CaCert {
             path: display.clone(),
-            source,
+            source: std::io::Error::new(std::io::ErrorKind::InvalidData, e),
         })?;
         roots.add(cert)?;
         added += 1;

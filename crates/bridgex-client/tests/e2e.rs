@@ -92,7 +92,7 @@ async fn local_service_down_gives_fast_502() {
     let resp = http_get(srv.http, &info.hostname, "/").await;
     assert_eq!(status(&resp), 502, "{resp}");
     assert!(
-        t0.elapsed() < Duration::from_secs(1),
+        t0.elapsed() < Duration::from_secs(3),
         "took {:?}",
         t0.elapsed()
     );

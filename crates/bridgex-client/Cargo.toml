@@ -19,7 +19,6 @@ clap.workspace = true
 dirs = "5.0"
 rand.workspace = true
 rustls.workspace = true
-rustls-pemfile.workspace = true
 reqwest = { workspace = true, features = ["rustls-tls-webpki-roots"] }
 serde_json.workspace = true
 serde.workspace = true

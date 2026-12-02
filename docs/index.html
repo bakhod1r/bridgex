@@ -1,0 +1,77 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>bridgex: self-hosted tunnels in Rust</title>
+<meta name="description" content="Expose local HTTP and TCP services on your own domain. TLS everywhere, one static binary, no database.">
+<style>
+  :root { color-scheme: light dark; --bg:#fbfbfa; --fg:#171717; --mut:#5f6368; --line:#e3e3e0; --acc:#b34a1a; --code:#f1f0ec; }
+  @media (prefers-color-scheme: dark) { :root { --bg:#111110; --fg:#ececea; --mut:#9a9a95; --line:#2a2a28; --acc:#e8794a; --code:#1b1b19; } }
+  * { box-sizing: border-box; }
+  body { margin:0; background:var(--bg); color:var(--fg); font:16px/1.6 ui-sans-serif,system-ui,-apple-system,"Segoe UI",sans-serif; }
+  main { max-width:760px; margin:0 auto; padding:56px 20px 80px; }
+  h1 { font-size:2.4rem; line-height:1.15; margin:0 0 12px; letter-spacing:-.02em; }
+  h2 { font-size:1.2rem; margin:44px 0 10px; }
+  p { margin:0 0 14px; } .lead { font-size:1.15rem; color:var(--mut); }
+  a { color:var(--acc); }
+  pre { background:var(--code); border:1px solid var(--line); border-radius:8px; padding:14px 16px; overflow-x:auto; font:13.5px/1.55 ui-monospace,SFMono-Regular,Menlo,monospace; }
+  code { font:0.92em ui-monospace,SFMono-Regular,Menlo,monospace; background:var(--code); padding:1px 5px; border-radius:4px; }
+  pre code { background:none; padding:0; }
+  ul { padding-left:1.2rem; } li { margin:4px 0; }
+  .cta a { display:inline-block; margin:0 10px 8px 0; padding:8px 16px; border:1px solid var(--acc); border-radius:8px; text-decoration:none; }
+  .cta a.primary { background:var(--acc); color:#fff; }
+  table { border-collapse:collapse; width:100%; font-size:.95rem; } td,th { text-align:left; padding:7px 10px; border-bottom:1px solid var(--line); }
+  footer { margin-top:56px; color:var(--mut); font-size:.9rem; }
+</style>
+</head>
+<body>
+<main>
+  <h1>bridgex</h1>
+  <p class="lead">Expose a local HTTP or TCP service on your own domain. TLS everywhere, one static Rust binary, no database.</p>
+  <p class="cta">
+    <a class="primary" href="https://github.com/bakhod1r/bridgex/releases">Download</a>
+    <a href="https://github.com/bakhod1r/bridgex">Source</a>
+  </p>
+
+  <h2>Quick start</h2>
+<pre><code>brew install bakhod1r/bridgex/bridgex      # or download a release archive
+bridgex auth &lt;token&gt; --server tunnel.example.com:4321
+bridgex http 3000 -s myapp                 # https://myapp.tunnel.example.com
+bridgex tcp 22                             # tunnel.example.com:41xxx</code></pre>
+
+  <h2>What you get</h2>
+  <ul>
+    <li><strong>HTTP and raw TCP tunnels</strong> with subdomains, custom hostnames and WebSocket upgrades.</li>
+    <li><strong>Encrypted control and data channels</strong> (rustls). Tokens never cross the network in plaintext.</li>
+    <li><strong>Token file or GitHub login</strong>, with allow-lists, constant-time checks and SIGHUP reload.</li>
+    <li><strong>Limits and safety:</strong> per-user tunnel caps, per-tunnel connection caps, idle timeouts, per-IP rate limits, trusted-proxy aware <code>X-Forwarded-*</code>.</li>
+    <li><strong>Operations:</strong> Prometheus <code>/metrics</code>, <code>/healthz</code>, graceful shutdown with drain, automatic rollback deploys.</li>
+    <li><strong>Request inspector</strong> (<code>bridgex-debug</code>) to see every request through a tunnel.</li>
+  </ul>
+
+  <h2>How it works</h2>
+  <p>The client opens a control connection and asks for a tunnel. When a public request arrives, the server tells the client over that connection; the client dials back a data connection with a one-time id and the server splices the two. Nothing is stored on disk except the token file.</p>
+<pre><code>browser ──https──▶ nginx/edge ──▶ bridgex-server ◀──tls── bridgex (your laptop) ──▶ localhost:3000
+                                       control + data (rustls)</code></pre>
+
+  <h2>Install the server</h2>
+<pre><code>docker run -d --name bridgex --network host --restart unless-stopped \
+  -v /opt/bridgex/server.toml:/etc/bridgex/server.toml:ro \
+  -v /opt/bridgex/tokens.toml:/etc/bridgex/tokens.toml:ro \
+  -v /opt/bridgex/tls:/etc/bridgex/tls:ro \
+  ghcr.io/bakhod1r/bridgex-server:latest</code></pre>
+  <p>You need a wildcard DNS record (<code>*.tunnel.example.com</code>), a certificate that covers the control host and the wildcard, and a reverse proxy for ports 80/443 (or run bridgex on them directly). The README has a sample nginx config and the full config reference.</p>
+
+  <h2>Platforms</h2>
+  <table>
+    <tr><th>OS</th><th>Architectures</th></tr>
+    <tr><td>macOS</td><td>arm64, x86_64</td></tr>
+    <tr><td>Linux (static musl)</td><td>x86_64, arm64</td></tr>
+    <tr><td>Windows</td><td>x86_64 (client)</td></tr>
+  </table>
+
+  <footer>MIT licensed. Inspired by <a href="https://github.com/azimjohn/jprq">jprq</a>; clean-room implementation, no code copied.</footer>
+</main>
+</body>
+</html>
