@@ -26,7 +26,9 @@
 ## 30-second start
 
 ```sh
-brew install bakhod1r/bridgex/bridgex
+curl -fsSL https://bakhod1r.github.io/bridgex/install.sh | sh     # macOS / Linux
+# Windows (PowerShell):  irm https://bakhod1r.github.io/bridgex/install.ps1 | iex
+# or: brew install bakhod1r/bridgex/bridgex
 bridgex --server tunnel.example.com:4321 auth <TOKEN>
 bridgex --server tunnel.example.com:4321 http 3000 -s myapp     # https://myapp.tunnel.example.com
 ```
@@ -105,7 +107,7 @@ container name `bridgex`) and `config/server.docker.toml`.
 #### Install on Linux with one command (systemd)
 
 ```sh
-sudo ./scripts/install-server.sh --domain tunnel.example.com \
+curl -fsSL https://bakhod1r.github.io/bridgex/install-server.sh | sudo bash -s -- --domain tunnel.example.com \
   --cert /etc/letsencrypt/live/tunnel.example.com/fullchain.pem \
   --key  /etc/letsencrypt/live/tunnel.example.com/privkey.pem
 ```

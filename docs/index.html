@@ -170,16 +170,21 @@
 
     <div class="install" id="install">
       <div class="tabs" role="tablist" aria-label="Install method">
-        <button role="tab" id="t-brew" aria-selected="true" aria-controls="p-brew" tabindex="0">Homebrew</button>
-        <button role="tab" id="t-tar" aria-selected="false" aria-controls="p-tar" tabindex="-1">Linux / macOS</button>
+        <button role="tab" id="t-sh" aria-selected="true" aria-controls="p-sh" tabindex="0">macOS / Linux</button>
+        <button role="tab" id="t-win" aria-selected="false" aria-controls="p-win" tabindex="-1">Windows</button>
+        <button role="tab" id="t-brew" aria-selected="false" aria-controls="p-brew" tabindex="-1">Homebrew</button>
         <button role="tab" id="t-cargo" aria-selected="false" aria-controls="p-cargo" tabindex="-1">Cargo</button>
       </div>
-      <div class="panel" role="tabpanel" id="p-brew" aria-labelledby="t-brew">
-        <pre><span class="p">$ </span><span data-cmd>brew install bakhod1r/bridgex/bridgex</span></pre>
+      <div class="panel" role="tabpanel" id="p-sh" aria-labelledby="t-sh">
+        <pre><span class="p">$ </span><span data-cmd>curl -fsSL https://bakhod1r.github.io/bridgex/install.sh | sh</span></pre>
         <button class="copy" type="button" aria-label="Copy install command"><svg aria-hidden="true"><use href="#i-copy"/></svg><span>Copy</span></button>
       </div>
-      <div class="panel" role="tabpanel" id="p-tar" aria-labelledby="t-tar" hidden>
-        <pre><span class="p">$ </span><span data-cmd>tar xzf bridgex-*-linux-musl.tar.gz &amp;&amp; sudo install bridgex-*/bridgex /usr/local/bin/</span></pre>
+      <div class="panel" role="tabpanel" id="p-win" aria-labelledby="t-win" hidden>
+        <pre><span class="p">PS&gt; </span><span data-cmd>irm https://bakhod1r.github.io/bridgex/install.ps1 | iex</span></pre>
+        <button class="copy" type="button" aria-label="Copy install command"><svg aria-hidden="true"><use href="#i-copy"/></svg><span>Copy</span></button>
+      </div>
+      <div class="panel" role="tabpanel" id="p-brew" aria-labelledby="t-brew" hidden>
+        <pre><span class="p">$ </span><span data-cmd>brew install bakhod1r/bridgex/bridgex</span></pre>
         <button class="copy" type="button" aria-label="Copy install command"><svg aria-hidden="true"><use href="#i-copy"/></svg><span>Copy</span></button>
       </div>
       <div class="panel" role="tabpanel" id="p-cargo" aria-labelledby="t-cargo" hidden>
@@ -239,7 +244,7 @@
       <div class="two">
         <div>
 <pre class="block"><span class="c"># DNS: *.tunnel.example.com  A  &lt;server ip&gt;</span>
-sudo ./install-server.sh \
+curl -fsSL https://bakhod1r.github.io/bridgex/install-server.sh | sudo bash -s -- \
   --domain tunnel.example.com \
   --cert /etc/letsencrypt/live/tunnel.example.com/fullchain.pem \
   --key  /etc/letsencrypt/live/tunnel.example.com/privkey.pem</pre>
