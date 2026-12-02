@@ -102,7 +102,7 @@ dependencies = [
 
 [[package]]
 name = "bridgex-client"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "bridgex-proto",
@@ -130,7 +130,7 @@ dependencies = [
 
 [[package]]
 name = "bridgex-debug"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "bridgex-client",
@@ -153,7 +153,7 @@ dependencies = [
 
 [[package]]
 name = "bridgex-proto"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "bytes",
  "rand 0.8.8",
@@ -165,7 +165,7 @@ dependencies = [
 
 [[package]]
 name = "bridgex-server"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "bridgex-proto",

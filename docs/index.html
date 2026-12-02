@@ -4,83 +4,316 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>bridgex: self-hosted tunnels in Rust</title>
+<meta name="description" content="Expose local HTTP and TCP services on your own domain. TLS everywhere, one static binary, no database.">
+<meta name="color-scheme" content="light dark">
 <link rel="icon" type="image/png" href="assets/favicon.png">
 <link rel="apple-touch-icon" href="assets/apple-touch-icon.png">
-<meta property="og:title" content="bridgex">
-<meta property="og:description" content="Self-hosted tunnels in Rust: expose local HTTP and TCP services on your own domain.">
+<meta property="og:type" content="website">
+<meta property="og:title" content="bridgex: self-hosted tunnels in Rust">
+<meta property="og:description" content="Expose local HTTP and TCP services on your own domain. TLS everywhere, one static binary, no database.">
 <meta property="og:image" content="https://bakhod1r.github.io/bridgex/assets/social-preview.png">
 <meta name="twitter:card" content="summary_large_image">
-<meta name="description" content="Expose local HTTP and TCP services on your own domain. TLS everywhere, one static binary, no database.">
 <style>
-  :root { color-scheme: light dark; --bg:#fbfbfa; --fg:#171717; --mut:#5f6368; --line:#e3e3e0; --acc:#b34a1a; --code:#f1f0ec; }
-  @media (prefers-color-scheme: dark) { :root { --bg:#111110; --fg:#ececea; --mut:#9a9a95; --line:#2a2a28; --acc:#e8794a; --code:#1b1b19; } }
-  * { box-sizing: border-box; }
-  body { margin:0; background:var(--bg); color:var(--fg); font:16px/1.6 ui-sans-serif,system-ui,-apple-system,"Segoe UI",sans-serif; }
-  main { max-width:760px; margin:0 auto; padding:56px 20px 80px; }
-  h1 { font-size:2.4rem; line-height:1.15; margin:0 0 12px; letter-spacing:-.02em; }
-  h2 { font-size:1.2rem; margin:44px 0 10px; }
-  p { margin:0 0 14px; } .lead { font-size:1.15rem; color:var(--mut); }
-  a { color:var(--acc); }
-  pre { background:var(--code); border:1px solid var(--line); border-radius:8px; padding:14px 16px; overflow-x:auto; font:13.5px/1.55 ui-monospace,SFMono-Regular,Menlo,monospace; }
-  code { font:0.92em ui-monospace,SFMono-Regular,Menlo,monospace; background:var(--code); padding:1px 5px; border-radius:4px; }
-  pre code { background:none; padding:0; }
-  ul { padding-left:1.2rem; } li { margin:4px 0; }
-  .cta a { display:inline-block; margin:0 10px 8px 0; padding:8px 16px; border:1px solid var(--acc); border-radius:8px; text-decoration:none; }
-  .cta a.primary { background:var(--acc); color:#fff; }
-  table { border-collapse:collapse; width:100%; font-size:.95rem; } td,th { text-align:left; padding:7px 10px; border-bottom:1px solid var(--line); }
-  .logo { max-width:100%; height:auto; border-radius:14px; display:block; }
-  .sr { position:absolute; width:1px; height:1px; overflow:hidden; clip:rect(0 0 0 0); }
-  footer { margin-top:56px; color:var(--mut); font-size:.9rem; }
+  /* Tokens: brand navy / cyan / orange from the logo. Text pairs checked for >= 4.5:1. */
+  :root {
+    --bg: #f8fafc; --surface: #ffffff; --surface-2: #eef2f7; --fg: #0b1b3a; --muted: #475569;
+    --line: #d5dde8; --accent: #c2410c; --on-accent: #ffffff; --accent-soft: #fff1e8;
+    --link: #0b5cab; --cyan: #0e7490; --ok: #15803d; --code-bg: #0b1b3a; --code-fg: #e6edf7; --code-dim: #8da2c0;
+    --ring: #0b5cab; --radius: 12px;
+    --font: ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+    --mono: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, "Liberation Mono", monospace;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #070d1c; --surface: #0e1730; --surface-2: #14203f; --fg: #eaf0fb; --muted: #9fb0cb;
+      --line: #223256; --accent: #f97316; --on-accent: #1a0d02; --accent-soft: #2a1608;
+      --link: #7cc0ff; --cyan: #5ee0f5; --ok: #4ade80; --code-bg: #050a16; --code-fg: #e6edf7; --code-dim: #7d92b4;
+      --ring: #7cc0ff;
+    }
+  }
+  *, *::before, *::after { box-sizing: border-box; }
+  html { scroll-behavior: smooth; -webkit-text-size-adjust: 100%; }
+  @media (prefers-reduced-motion: reduce) { html { scroll-behavior: auto; } * { transition: none !important; animation: none !important; } }
+  body { margin: 0; background: var(--bg); color: var(--fg); font: 16px/1.65 var(--font); }
+  img, svg { max-width: 100%; }
+  a { color: var(--link); text-underline-offset: 3px; }
+  a:hover { text-decoration-thickness: 2px; }
+  :focus-visible { outline: 3px solid var(--ring); outline-offset: 2px; border-radius: 6px; }
+  .skip { position: absolute; left: -999px; top: 8px; background: var(--surface); color: var(--fg); padding: 8px 14px; border-radius: 8px; z-index: 20; border: 1px solid var(--line); }
+  .skip:focus { left: 8px; }
+  .wrap { width: min(1080px, 100% - 40px); margin-inline: auto; }
+
+  /* header */
+  header.top { position: sticky; top: 0; z-index: 10; background: color-mix(in srgb, var(--bg) 88%, transparent); backdrop-filter: blur(10px); border-bottom: 1px solid var(--line); }
+  .bar { display: flex; align-items: center; justify-content: space-between; gap: 16px; min-height: 60px; }
+  .brand { display: flex; align-items: center; gap: 10px; font-weight: 700; letter-spacing: -.01em; color: var(--fg); text-decoration: none; font-size: 1.1rem; }
+  .brand img { width: 30px; height: 30px; }
+  nav ul { list-style: none; display: flex; gap: 4px; margin: 0; padding: 0; align-items: center; }
+  nav a { display: inline-flex; align-items: center; min-height: 44px; padding: 0 12px; color: var(--muted); text-decoration: none; border-radius: 8px; font-size: .95rem; }
+  nav a:hover { color: var(--fg); background: var(--surface-2); }
+  nav a.gh { color: var(--fg); border: 1px solid var(--line); }
+  @media (max-width: 640px) { nav li.opt { display: none; } }
+
+  /* hero */
+  .hero { padding: 72px 0 56px; text-align: center; }
+  .logo { display: block; margin: 0 auto 18px; width: min(220px, 56vw); height: auto; }
+  h1 { font-size: clamp(2rem, 5.2vw, 3.4rem); line-height: 1.1; letter-spacing: -.03em; margin: 0 auto 16px; max-width: 18ch; text-wrap: balance; }
+  h1 .x { color: var(--accent); }
+  .lead { font-size: clamp(1.05rem, 2.2vw, 1.25rem); color: var(--muted); max-width: 56ch; margin: 0 auto 28px; text-wrap: pretty; }
+  .cta { display: flex; flex-wrap: wrap; gap: 12px; justify-content: center; margin-bottom: 40px; }
+  .btn { display: inline-flex; align-items: center; gap: 8px; min-height: 46px; padding: 0 20px; border-radius: 10px; font-weight: 600; text-decoration: none; border: 1px solid var(--line); color: var(--fg); background: var(--surface); transition: background .16s, border-color .16s, transform .16s; cursor: pointer; font-size: 1rem; }
+  .btn:hover { background: var(--surface-2); border-color: var(--muted); }
+  .btn.primary { background: var(--accent); color: var(--on-accent); border-color: var(--accent); }
+  .btn.primary:hover { filter: brightness(1.08); }
+  .btn svg { width: 18px; height: 18px; }
+
+  /* install box */
+  .install { max-width: 720px; margin: 0 auto; text-align: left; background: var(--code-bg); border: 1px solid var(--line); border-radius: var(--radius); overflow: hidden; }
+  .tabs { display: flex; gap: 2px; padding: 8px 8px 0; border-bottom: 1px solid #1c2a4a; overflow-x: auto; }
+  .tabs button { font: inherit; font-size: .9rem; min-height: 40px; padding: 0 14px; background: none; border: 0; color: var(--code-dim); cursor: pointer; border-radius: 8px 8px 0 0; white-space: nowrap; }
+  .tabs button[aria-selected="true"] { color: var(--code-fg); background: #12204a; box-shadow: inset 0 -2px 0 var(--accent); }
+  .tabs button:hover { color: var(--code-fg); }
+  .panel { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 16px 16px 16px 20px; }
+  .panel[hidden] { display: none; }
+  .panel pre { margin: 0; overflow-x: auto; color: var(--code-fg); font: 14.5px/1.7 var(--mono); flex: 1; }
+  .panel .p { color: var(--code-dim); user-select: none; }
+  .copy { flex: none; min-width: 44px; min-height: 44px; display: inline-flex; align-items: center; justify-content: center; gap: 6px; padding: 0 12px; background: #12204a; color: var(--code-fg); border: 1px solid #243665; border-radius: 8px; font: inherit; font-size: .85rem; cursor: pointer; transition: background .16s; }
+  .copy:hover { background: #1b2d63; }
+  .copy svg { width: 16px; height: 16px; }
+  .copy[data-done="true"] { color: #4ade80; border-color: #1f6f3d; }
+  .note { color: var(--muted); font-size: .9rem; margin: 14px auto 0; max-width: 720px; text-align: left; }
+
+  /* sections */
+  section { padding: 64px 0; border-top: 1px solid var(--line); }
+  h2 { font-size: clamp(1.5rem, 3.2vw, 2rem); letter-spacing: -.02em; margin: 0 0 8px; line-height: 1.2; }
+  .sub { color: var(--muted); margin: 0 0 32px; max-width: 60ch; }
+  .grid { display: grid; gap: 16px; grid-template-columns: repeat(3, 1fr); }
+  @media (max-width: 900px) { .grid { grid-template-columns: repeat(2, 1fr); } }
+  @media (max-width: 560px) { .grid { grid-template-columns: 1fr; } }
+  .card { background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius); padding: 20px; }
+  .card h3 { margin: 12px 0 6px; font-size: 1.05rem; letter-spacing: -.01em; }
+  .card p { margin: 0; color: var(--muted); font-size: .96rem; }
+  .ico { width: 40px; height: 40px; border-radius: 10px; display: grid; place-items: center; background: var(--accent-soft); color: var(--accent); }
+  .ico svg { width: 22px; height: 22px; }
+
+  /* flow diagram */
+  .flow { background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius); padding: 24px; }
+  .flow svg { width: 100%; height: auto; display: block; }
+  .flow text { font-family: var(--font); fill: var(--fg); font-size: 14px; }
+  .flow .dim { fill: var(--muted); font-size: 12px; }
+  .flow .box { fill: var(--surface-2); stroke: var(--line); }
+  .flow .line { stroke: var(--muted); stroke-width: 2; fill: none; }
+  .flow .tun { stroke: var(--cyan); stroke-width: 3; fill: none; stroke-dasharray: 6 5; }
+  .steps { margin: 24px 0 0; padding: 0; list-style: none; display: grid; gap: 12px; counter-reset: s; }
+  .steps li { counter-increment: s; display: grid; grid-template-columns: 34px 1fr; gap: 12px; align-items: start; color: var(--muted); }
+  .steps li::before { content: counter(s); display: grid; place-items: center; width: 30px; height: 30px; border-radius: 50%; background: var(--accent-soft); color: var(--accent); font-weight: 700; font-size: .9rem; }
+  .steps b { color: var(--fg); }
+
+  /* code / tables */
+  pre.block { background: var(--code-bg); color: var(--code-fg); border: 1px solid var(--line); border-radius: var(--radius); padding: 16px 20px; overflow-x: auto; font: 14px/1.7 var(--mono); margin: 0 0 16px; }
+  pre.block .c { color: var(--code-dim); }
+  code { font-family: var(--mono); font-size: .9em; background: var(--surface-2); padding: 1px 6px; border-radius: 5px; }
+  .two { display: grid; gap: 24px; grid-template-columns: 1fr 1fr; align-items: start; }
+  @media (max-width: 800px) { .two { grid-template-columns: 1fr; } }
+  .tablewrap { overflow-x: auto; border: 1px solid var(--line); border-radius: var(--radius); background: var(--surface); }
+  table { border-collapse: collapse; width: 100%; font-size: .95rem; min-width: 360px; }
+  th, td { text-align: left; padding: 10px 14px; border-bottom: 1px solid var(--line); }
+  th { color: var(--muted); font-weight: 600; font-size: .85rem; letter-spacing: .02em; text-transform: uppercase; }
+  tr:last-child td { border-bottom: 0; }
+
+  footer { border-top: 1px solid var(--line); padding: 32px 0 48px; color: var(--muted); font-size: .92rem; }
+  footer .row { display: flex; flex-wrap: wrap; gap: 12px 24px; justify-content: space-between; align-items: center; }
+  footer ul { list-style: none; display: flex; gap: 20px; margin: 0; padding: 0; flex-wrap: wrap; }
 </style>
 </head>
 <body>
-<main>
-  <p><picture><source media="(prefers-color-scheme: dark)" srcset="assets/logo-dark.png"><img class="logo" src="assets/logo-light.png" alt="bridgex" width="260" height="256"></picture></p>
-  <h1 class="sr">bridgex</h1>
-  <p class="lead">Expose a local HTTP or TCP service on your own domain. TLS everywhere, one static Rust binary, no database.</p>
-  <p class="cta">
-    <a class="primary" href="https://github.com/bakhod1r/bridgex/releases">Download</a>
-    <a href="https://github.com/bakhod1r/bridgex">Source</a>
-  </p>
+<a class="skip" href="#main">Skip to content</a>
 
-  <h2>Quick start</h2>
-<pre><code>brew install bakhod1r/bridgex/bridgex      # or download a release archive
-bridgex auth &lt;token&gt; --server tunnel.example.com:4321
-bridgex http 3000 -s myapp                 # https://myapp.tunnel.example.com
-bridgex tcp 22                             # tunnel.example.com:41xxx</code></pre>
+<svg width="0" height="0" style="position:absolute" aria-hidden="true" focusable="false">
+  <defs>
+    <symbol id="i-globe" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3a14 14 0 0 1 0 18M12 3a14 14 0 0 0 0 18"/></symbol>
+    <symbol id="i-lock" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="10" width="16" height="11" rx="2"/><path d="M8 10V7a4 4 0 0 1 8 0v3"/></symbol>
+    <symbol id="i-box" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21 8 12 3 3 8l9 5 9-5Z"/><path d="M3 8v8l9 5 9-5V8M12 13v8"/></symbol>
+    <symbol id="i-shield" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3 4 6v6c0 5 3.4 8 8 9 4.6-1 8-4 8-9V6l-8-3Z"/><path d="m9 12 2 2 4-4"/></symbol>
+    <symbol id="i-gauge" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 18a8 8 0 1 1 16 0"/><path d="m12 18 4-6"/></symbol>
+    <symbol id="i-eye" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M2 12s3.6-7 10-7 10 7 10 7-3.6 7-10 7S2 12 2 12Z"/><circle cx="12" cy="12" r="3"/></symbol>
+    <symbol id="i-copy" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15V6a2 2 0 0 1 2-2h9"/></symbol>
+    <symbol id="i-check" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m5 12 5 5 9-10"/></symbol>
+    <symbol id="i-down" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 4v11m0 0 4-4m-4 4-4-4M5 20h14"/></symbol>
+    <symbol id="i-git" viewBox="0 0 24 24" fill="currentColor"><path d="M12 2a10 10 0 0 0-3.2 19.5c.5.1.7-.2.7-.5v-1.7c-2.8.6-3.4-1.3-3.4-1.3-.5-1.2-1.1-1.5-1.1-1.5-.9-.6.1-.6.1-.6 1 .1 1.5 1 1.5 1 .9 1.5 2.4 1.1 3 .8.1-.7.4-1.1.6-1.3-2.2-.3-4.6-1.1-4.6-5 0-1.1.4-2 1-2.7-.1-.3-.4-1.300.1-2.700 0 0 .8-.3 2.800 1a9.600 9.600 0 0 1 5 0c1.900-1.300 2.800-1 2.800-1 .5 1.400.2 2.400.1 2.700.6.7 1 1.600 1 2.700 0 3.900-2.400 4.700-4.600 5 .4.3.7.9.7 1.900v2.800c0 .3.2.6.7.5A10 10 0 0 0 12 2Z"/></symbol>
+  </defs>
+</svg>
 
-  <h2>What you get</h2>
-  <ul>
-    <li><strong>HTTP and raw TCP tunnels</strong> with subdomains, custom hostnames and WebSocket upgrades.</li>
-    <li><strong>Encrypted control and data channels</strong> (rustls). Tokens never cross the network in plaintext.</li>
-    <li><strong>Token file or GitHub login</strong>, with allow-lists, constant-time checks and SIGHUP reload.</li>
-    <li><strong>Limits and safety:</strong> per-user tunnel caps, per-tunnel connection caps, idle timeouts, per-IP rate limits, trusted-proxy aware <code>X-Forwarded-*</code>.</li>
-    <li><strong>Operations:</strong> Prometheus <code>/metrics</code>, <code>/healthz</code>, graceful shutdown with drain, automatic rollback deploys.</li>
-    <li><strong>Request inspector</strong> (<code>bridgex-debug</code>) to see every request through a tunnel.</li>
-  </ul>
+<header class="top">
+  <div class="wrap bar">
+    <a class="brand" href="#top"><img src="assets/favicon.png" alt="" width="30" height="30">bridgex</a>
+    <nav aria-label="Primary">
+      <ul>
+        <li class="opt"><a href="#features">Features</a></li>
+        <li class="opt"><a href="#how">How it works</a></li>
+        <li><a href="#server">Server</a></li>
+        <li><a class="gh" href="https://github.com/bakhod1r/bridgex"><svg width="18" height="18" aria-hidden="true"><use href="#i-git"/></svg>&nbsp;GitHub</a></li>
+      </ul>
+    </nav>
+  </div>
+</header>
 
-  <h2>How it works</h2>
-  <p>The client opens a control connection and asks for a tunnel. When a public request arrives, the server tells the client over that connection; the client dials back a data connection with a one-time id and the server splices the two. Nothing is stored on disk except the token file.</p>
-<pre><code>browser ──https──▶ nginx/edge ──▶ bridgex-server ◀──tls── bridgex (your laptop) ──▶ localhost:3000
-                                       control + data (rustls)</code></pre>
+<main id="main">
+  <div class="wrap hero" id="top">
+    <img class="logo" src="assets/logo.png" alt="bridgex logo: a bridge between a laptop and a server" width="260" height="260">
+    <h1>Self-hosted tunnels, <span class="x">built in Rust</span></h1>
+    <p class="lead">Put a service on your laptop at <code>https://name.your-domain.com</code> or on a public TCP port, through a server you control. TLS everywhere, one static binary, no database.</p>
+    <div class="cta">
+      <a class="btn primary" href="https://github.com/bakhod1r/bridgex/releases"><svg aria-hidden="true"><use href="#i-down"/></svg>Download</a>
+      <a class="btn" href="https://github.com/bakhod1r/bridgex"><svg aria-hidden="true"><use href="#i-git"/></svg>View source</a>
+    </div>
 
-  <h2>Install the server</h2>
-<pre><code>docker run -d --name bridgex --network host --restart unless-stopped \
-  -v /opt/bridgex/server.toml:/etc/bridgex/server.toml:ro \
-  -v /opt/bridgex/tokens.toml:/etc/bridgex/tokens.toml:ro \
-  -v /opt/bridgex/tls:/etc/bridgex/tls:ro \
-  ghcr.io/bakhod1r/bridgex-server:latest</code></pre>
-  <p>You need a wildcard DNS record (<code>*.tunnel.example.com</code>), a certificate that covers the control host and the wildcard, and a reverse proxy for ports 80/443 (or run bridgex on them directly). The README has a sample nginx config and the full config reference.</p>
+    <div class="install" id="install">
+      <div class="tabs" role="tablist" aria-label="Install method">
+        <button role="tab" id="t-brew" aria-selected="true" aria-controls="p-brew" tabindex="0">Homebrew</button>
+        <button role="tab" id="t-tar" aria-selected="false" aria-controls="p-tar" tabindex="-1">Linux / macOS</button>
+        <button role="tab" id="t-cargo" aria-selected="false" aria-controls="p-cargo" tabindex="-1">Cargo</button>
+      </div>
+      <div class="panel" role="tabpanel" id="p-brew" aria-labelledby="t-brew">
+        <pre><span class="p">$ </span><span data-cmd>brew install bakhod1r/bridgex/bridgex</span></pre>
+        <button class="copy" type="button" aria-label="Copy install command"><svg aria-hidden="true"><use href="#i-copy"/></svg><span>Copy</span></button>
+      </div>
+      <div class="panel" role="tabpanel" id="p-tar" aria-labelledby="t-tar" hidden>
+        <pre><span class="p">$ </span><span data-cmd>tar xzf bridgex-*-linux-musl.tar.gz &amp;&amp; sudo install bridgex-*/bridgex /usr/local/bin/</span></pre>
+        <button class="copy" type="button" aria-label="Copy install command"><svg aria-hidden="true"><use href="#i-copy"/></svg><span>Copy</span></button>
+      </div>
+      <div class="panel" role="tabpanel" id="p-cargo" aria-labelledby="t-cargo" hidden>
+        <pre><span class="p">$ </span><span data-cmd>cargo install --locked --git https://github.com/bakhod1r/bridgex bridgex-client</span></pre>
+        <button class="copy" type="button" aria-label="Copy install command"><svg aria-hidden="true"><use href="#i-copy"/></svg><span>Copy</span></button>
+      </div>
+    </div>
+    <p class="note">Then: <code>bridgex auth &lt;token&gt; --server tunnel.example.com:4321</code> and <code>bridgex http 3000 -s myapp</code>.</p>
+    <p class="sr-status" id="status" role="status" aria-live="polite" style="position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0)"></p>
+  </div>
 
-  <h2>Platforms</h2>
-  <table>
-    <tr><th>OS</th><th>Architectures</th></tr>
-    <tr><td>macOS</td><td>arm64, x86_64</td></tr>
-    <tr><td>Linux (static musl)</td><td>x86_64, arm64</td></tr>
-    <tr><td>Windows</td><td>x86_64 (client)</td></tr>
-  </table>
+  <section id="features">
+    <div class="wrap">
+      <h2>Everything you need to run tunnels in public</h2>
+      <p class="sub">The parts that usually hurt: encryption, abuse, operations. Done in the box.</p>
+      <div class="grid">
+        <article class="card"><span class="ico"><svg aria-hidden="true"><use href="#i-globe"/></svg></span><h3>HTTP and raw TCP</h3><p>Subdomains, custom hostnames, WebSocket upgrades. Anything that speaks TCP works: SSH, databases, game servers.</p></article>
+        <article class="card"><span class="ico"><svg aria-hidden="true"><use href="#i-lock"/></svg></span><h3>Encrypted by default</h3><p>Control and data channels use rustls. Tokens and tunneled traffic never cross the network in plaintext.</p></article>
+        <article class="card"><span class="ico"><svg aria-hidden="true"><use href="#i-box"/></svg></span><h3>One binary, no database</h3><p>Static musl builds for Linux and macOS. Tokens live in a file, state lives in memory, deploys roll back on failure.</p></article>
+        <article class="card"><span class="ico"><svg aria-hidden="true"><use href="#i-shield"/></svg></span><h3>Safe to expose</h3><p>Per-user and per-tunnel limits, timeouts, per-IP rate limits, constant-time token checks and GitHub login with allow-lists.</p></article>
+        <article class="card"><span class="ico"><svg aria-hidden="true"><use href="#i-gauge"/></svg></span><h3>Built to operate</h3><p>Prometheus <code>/metrics</code>, <code>/healthz</code>, graceful shutdown with drain, hardened systemd unit, trusted-proxy aware headers.</p></article>
+        <article class="card"><span class="ico"><svg aria-hidden="true"><use href="#i-eye"/></svg></span><h3>Request inspector</h3><p><code>bridgex-debug</code> records every request that goes through a tunnel and shows it in a local web UI.</p></article>
+      </div>
+    </div>
+  </section>
 
-  <footer>MIT licensed.</footer>
+  <section id="how">
+    <div class="wrap">
+      <h2>How it works</h2>
+      <p class="sub">The client keeps one control connection open. Each public request gets its own data connection, paired by a one-time id.</p>
+      <div class="flow">
+        <svg viewBox="0 0 880 200" role="img" aria-label="A browser reaches the edge and the bridgex server; the server and the bridgex client are linked by a TLS tunnel; the client forwards to localhost:3000">
+          <rect class="box" x="10" y="70" width="130" height="60" rx="10"/><text x="75" y="105" text-anchor="middle">Browser</text>
+          <rect class="box" x="230" y="70" width="170" height="60" rx="10"/><text x="315" y="97" text-anchor="middle">Edge / nginx</text><text class="dim" x="315" y="116" text-anchor="middle">TLS, wildcard cert</text>
+          <rect class="box" x="480" y="70" width="170" height="60" rx="10"/><text x="565" y="97" text-anchor="middle">bridgex-server</text><text class="dim" x="565" y="116" text-anchor="middle">routes by Host</text>
+          <rect class="box" x="740" y="70" width="130" height="60" rx="10"/><text x="805" y="97" text-anchor="middle">bridgex</text><text class="dim" x="805" y="116" text-anchor="middle">your laptop</text>
+          <path class="line" d="M140 100h90"/><path class="line" d="M400 100h80"/>
+          <path class="tun" d="M650 100h90"/>
+          <text class="dim" x="95" y="90" text-anchor="middle"> </text>
+          <text class="dim" x="695" y="88" text-anchor="middle">TLS</text>
+          <text class="dim" x="805" y="160" text-anchor="middle">localhost:3000</text>
+          <path class="line" d="M805 130v16"/>
+        </svg>
+      </div>
+      <ol class="steps">
+        <li><span><b>Connect.</b> The client opens a TLS control connection, authenticates and asks for a tunnel.</span></li>
+        <li><span><b>Park.</b> A public request arrives; the server parks the socket under a random 64-bit id and tells the client.</span></li>
+        <li><span><b>Pair.</b> The client dials your local service and the server's data port, sends the id, and the server splices both sockets.</span></li>
+      </ol>
+    </div>
+  </section>
+
+  <section id="server">
+    <div class="wrap">
+      <h2>Run your own server</h2>
+      <p class="sub">You need a domain with a wildcard DNS record, a certificate for it, and a Linux box.</p>
+      <div class="two">
+        <div>
+<pre class="block"><span class="c"># DNS: *.tunnel.example.com  A  &lt;server ip&gt;</span>
+sudo ./install-server.sh \
+  --domain tunnel.example.com \
+  --cert /etc/letsencrypt/live/tunnel.example.com/fullchain.pem \
+  --key  /etc/letsencrypt/live/tunnel.example.com/privkey.pem</pre>
+          <p class="sub" style="margin-bottom:0">One script: downloads the release, creates an unprivileged user, writes the config and a hashed token, installs the hardened systemd unit. See the README for the config reference, nginx setup and deploys.</p>
+        </div>
+        <div class="tablewrap">
+          <table>
+            <thead><tr><th>Platform</th><th>Architectures</th></tr></thead>
+            <tbody>
+              <tr><td>Linux (static musl)</td><td>x86_64, arm64</td></tr>
+              <tr><td>macOS</td><td>Apple Silicon, Intel</td></tr>
+              <tr><td>Windows</td><td>x86_64 (client)</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+  </section>
 </main>
+
+<footer>
+  <div class="wrap row">
+    <span>MIT licensed. &copy; bridgex contributors.</span>
+    <ul>
+      <li><a href="https://github.com/bakhod1r/bridgex">Source</a></li>
+      <li><a href="https://github.com/bakhod1r/bridgex/releases">Releases</a></li>
+      <li><a href="https://github.com/bakhod1r/bridgex/issues">Issues</a></li>
+      <li><a href="https://github.com/bakhod1r/bridgex/security/advisories/new">Report a vulnerability</a></li>
+    </ul>
+  </div>
+</footer>
+
+<script>
+(function () {
+  var tabs = Array.prototype.slice.call(document.querySelectorAll('[role="tab"]'));
+  function select(tab) {
+    tabs.forEach(function (t) {
+      var on = t === tab;
+      t.setAttribute('aria-selected', on);
+      t.tabIndex = on ? 0 : -1;
+      document.getElementById(t.getAttribute('aria-controls')).hidden = !on;
+    });
+  }
+  tabs.forEach(function (t, i) {
+    t.addEventListener('click', function () { select(t); });
+    t.addEventListener('keydown', function (e) {
+      var n = e.key === 'ArrowRight' ? (i + 1) % tabs.length : e.key === 'ArrowLeft' ? (i + tabs.length - 1) % tabs.length : -1;
+      if (n >= 0) { e.preventDefault(); tabs[n].focus(); select(tabs[n]); }
+    });
+  });
+  var status = document.getElementById('status');
+  document.querySelectorAll('.copy').forEach(function (btn) {
+    btn.addEventListener('click', function () {
+      var text = btn.parentNode.querySelector('[data-cmd]').textContent;
+      var done = function () {
+        btn.dataset.done = 'true';
+        btn.querySelector('span').textContent = 'Copied';
+        btn.querySelector('use').setAttribute('href', '#i-check');
+        status.textContent = 'Command copied to clipboard';
+        setTimeout(function () {
+          btn.dataset.done = 'false';
+          btn.querySelector('span').textContent = 'Copy';
+          btn.querySelector('use').setAttribute('href', '#i-copy');
+        }, 1800);
+      };
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(text).then(done, function () { status.textContent = 'Copy failed, select the text manually'; });
+      } else {
+        var r = document.createRange(); r.selectNodeContents(btn.parentNode.querySelector('[data-cmd]'));
+        var s = getSelection(); s.removeAllRanges(); s.addRange(r); status.textContent = 'Press Ctrl+C to copy';
+      }
+    });
+  });
+})();
+</script>
 </body>
 </html>

@@ -1,8 +1,5 @@
 <p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/logo-dark.png">
-    <img src="docs/assets/logo-light.png" alt="bridgex" width="300">
-  </picture>
+  <img src="docs/assets/logo.png" alt="bridgex" width="300">
 </p>
 
 <p align="center"><b>Self-hosted tunnels in Rust.</b> Put a service on your laptop at
@@ -105,18 +102,19 @@ Open the firewall for `80`/`443`, `4321`, and the private (`20000-29999`) and pu
 (`30000-39999`) port ranges. Docker: see `docker-compose.example.yml` (host networking,
 container name `bridgex`) and `config/server.docker.toml`.
 
-#### Run it under systemd
-
-`deploy/systemd/bridgex.service` runs the static `bridgex-server` binary as an unprivileged
-`bridgex` user with a hardened sandbox (`NoNewPrivileges`, no capabilities, read-only
-filesystem, syscall filter). Layout used by the deploy script: `/opt/bridgex/{server.toml,tokens.toml,tls/}`
-and `/opt/bridgex/bin/bridgex-server` (symlink into `/opt/bridgex/releases/<version>/`).
+#### Install on Linux with one command (systemd)
 
 ```sh
-sudo useradd --system --no-create-home --shell /usr/sbin/nologin bridgex
-sudo install -m 644 deploy/systemd/bridgex.service /etc/systemd/system/
-sudo systemctl enable --now bridgex
+sudo ./scripts/install-server.sh --domain tunnel.example.com \
+  --cert /etc/letsencrypt/live/tunnel.example.com/fullchain.pem \
+  --key  /etc/letsencrypt/live/tunnel.example.com/privkey.pem
 ```
+
+The script downloads the latest release (checksum verified) or uses a `bridgex-server` next to it
+(`--binary FILE` to pick one), creates an unprivileged `bridgex` user, writes `server.toml` and a
+hashed admin token (printed once), installs the hardened systemd unit and waits for `/healthz`.
+Re-running it upgrades the binary and keeps your config and tokens. Layout: `/opt/bridgex/{server.toml,tokens.toml,tls/}`,
+`/opt/bridgex/bin/bridgex-server` (symlink into `releases/<version>/`).
 
 `deploy/bridgex-deploy` installs a new release from a `tar.gz` on stdin, restarts the unit,
 waits for `/healthz` and rolls back on failure; the release workflow calls it over a
