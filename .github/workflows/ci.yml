@@ -6,6 +6,11 @@ on:
     branches: [main]
 env:
   CARGO_TERM_COLOR: always
+permissions:
+  contents: read
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
 jobs:
   check:
     runs-on: ubuntu-latest
@@ -27,6 +32,10 @@ jobs:
       - run: cargo test --workspace
   supply-chain:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      checks: write   # rustsec/audit-check publishes its result as a check run
+      issues: write
     steps:
       - uses: actions/checkout@v4
       - uses: EmbarkStudios/cargo-deny-action@v2
