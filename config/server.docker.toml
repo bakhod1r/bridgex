@@ -1,0 +1,26 @@
+# Config for the container image, run behind an nginx edge proxy on the same host
+# (host networking; non-root, so no ports below 1024).
+#
+# nginx terminates public HTTPS and proxies to http_addr. bridgex itself serves:
+#   - control (4321) and the per-tunnel private data ports: TLS, using tls_cert/tls_key
+#   - public TCP tunnel ports (41000-41999): raw TCP
+domain = "bridgex.example.com"
+control_addr = "0.0.0.0:4321"
+http_addr = "127.0.0.1:8081"     # only nginx may reach this
+admin_addr = "0.0.0.0:9090"      # /healthz; publish only to your orchestrator, never the internet
+private_port_range = [40000, 40999]
+public_tcp_port_range = [41000, 41999]
+tokens_file = "/etc/bridgex/tokens.toml"
+
+# Control + data TLS. The certificate must cover the hostname clients dial for the control
+# port (e.g. tunnel.example.com, covered by a *.example.com wildcard). control_tls defaults
+# to true when tls_cert is set; there is no https_addr because nginx terminates HTTPS.
+tls_cert = "/etc/bridgex/tls/fullchain.pem"
+tls_key = "/etc/bridgex/tls/privkey.pem"
+
+# nginx connects from loopback: honor and extend its X-Forwarded-For/Proto/Host headers.
+trusted_proxies = ["127.0.0.1/32", "::1/128"]
+
+[limits]
+tunnels_per_user = 3
+conns_per_tunnel = 64

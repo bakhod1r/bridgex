@@ -1,0 +1,38 @@
+domain = "bridgex.example.com"
+control_addr = "0.0.0.0:4321"
+http_addr = "0.0.0.0:80"
+private_port_range = [20000, 29999]
+public_tcp_port_range = [30000, 39999]
+# TLS (wildcard cert for *.domain). With tls_cert/tls_key set, the control port and the
+# private data ports are TLS too (control_tls defaults to true), so tokens and tunneled
+# traffic are encrypted between client and server. The cert must cover the hostname clients
+# use for the control port. Production servers should always set these.
+# tls_cert = "/etc/bridgex/fullchain.pem"
+# tls_key = "/etc/bridgex/privkey.pem"
+# control_tls = true            # false = plaintext control/data (dev only)
+# Public HTTPS listener (skip when a reverse proxy terminates HTTPS):
+# https_addr = "0.0.0.0:443"
+# http_redirect = true
+# Behind nginx/another proxy: peers in these CIDRs get their X-Forwarded-For/Proto/Host
+# honored and extended; everyone else's are replaced.
+# trusted_proxies = ["127.0.0.1/32", "::1/128"]
+admin_addr = "127.0.0.1:9090"   # /metrics and /healthz (omit to disable)
+forwarded_headers = true         # add X-Forwarded-For/Proto/Host to HTTP requests
+tokens_file = "config/tokens.example.toml"
+
+[limits]
+tunnels_per_user = 3
+conns_per_tunnel = 64
+pending_timeout_secs = 10
+idle_timeout_secs = 600          # close spliced connections silent this long
+control_conns_per_min = 10       # per client IP; 0 disables
+shutdown_grace_secs = 30
+
+# GitHub login: clients run `bridgex auth --github --github-client-id <id>`; the server
+# verifies the token with api.github.com. At least one allow-list is required.
+# [github]
+# enabled = true
+# allowed_users = ["alice"]
+# allowed_orgs = ["acme"]      # members of these orgs (client token needs read:org)
+# allow_any_user = false       # explicit opt-in for any valid GitHub account
+# cache_ttl_secs = 600

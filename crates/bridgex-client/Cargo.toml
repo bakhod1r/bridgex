@@ -1,0 +1,40 @@
+[package]
+name = "bridgex-client"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+description = "bridgex tunnel client"
+
+[[bin]]
+name = "bridgex"
+path = "src/main.rs"
+
+[dependencies]
+bridgex-proto = { path = "../bridgex-proto" }
+anyhow.workspace = true
+clap.workspace = true
+dirs = "5.0"
+rand.workspace = true
+rustls.workspace = true
+rustls-pemfile.workspace = true
+reqwest = { workspace = true, features = ["rustls-tls-webpki-roots"] }
+serde_json.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-rustls.workspace = true
+tokio-util.workspace = true
+toml.workspace = true
+tracing.workspace = true
+tracing-subscriber = { workspace = true, features = ["json"] }
+webpki-roots.workspace = true
+
+[dev-dependencies]
+bridgex-server = { path = "../bridgex-server" }
+hex.workspace = true
+rcgen.workspace = true
+sha2.workspace = true
+tempfile.workspace = true

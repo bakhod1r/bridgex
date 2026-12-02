@@ -1,0 +1,102 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>bridgex inspector</title>
+<style>
+  :root { --bg:#fff; --fg:#1b1f24; --muted:#6a737d; --line:#d8dee4; --sel:#e6f0ff; --ok:#1a7f37; --warn:#9a6700; --bad:#cf222e; }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg:#0d1117; --fg:#e6edf3; --muted:#8b949e; --line:#30363d; --sel:#16314f; --ok:#3fb950; --warn:#d29922; --bad:#f85149; }
+  }
+  * { box-sizing: border-box; }
+  body { margin:0; background:var(--bg); color:var(--fg); font:14px/1.4 system-ui, sans-serif; }
+  header { display:flex; gap:12px; align-items:center; padding:10px 16px; border-bottom:1px solid var(--line); }
+  header h1 { font-size:15px; margin:0; flex:1; }
+  button { font:inherit; padding:4px 10px; border:1px solid var(--line); background:transparent; color:var(--fg); border-radius:6px; cursor:pointer; }
+  main { display:grid; grid-template-columns:minmax(320px, 1fr) 1.4fr; height:calc(100vh - 49px); }
+  #list { overflow:auto; border-right:1px solid var(--line); }
+  .row { display:grid; grid-template-columns:3.2em 4.5em 1fr 3.5em 5em; gap:8px; padding:6px 12px; border-bottom:1px solid var(--line); cursor:pointer; align-items:baseline; }
+  .row.sel { background:var(--sel); }
+  .path { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  .muted { color:var(--muted); }
+  .s2 { color:var(--ok); } .s3, .s4 { color:var(--warn); } .s5 { color:var(--bad); }
+  #detail { overflow:auto; padding:12px 16px; }
+  pre { white-space:pre-wrap; word-break:break-all; background:transparent; border:1px solid var(--line); border-radius:6px; padding:10px; margin:6px 0 16px; font:12px/1.5 ui-monospace, monospace; }
+  h2 { font-size:13px; margin:0; color:var(--muted); text-transform:uppercase; letter-spacing:.04em; }
+  @media (max-width: 800px) { main { grid-template-columns:1fr; height:auto; } #list { max-height:40vh; border-right:0; border-bottom:1px solid var(--line); } }
+</style>
+</head>
+<body>
+<header>
+  <h1>bridgex inspector</h1>
+  <span id="count" class="muted"></span>
+  <button id="clear" type="button">Clear</button>
+</header>
+<main>
+  <div id="list"></div>
+  <div id="detail"><p class="muted">Select a request.</p></div>
+</main>
+<script>
+"use strict";
+// All captured data is attacker-controlled: only ever written via textContent.
+let entries = [];
+let selected = null;
+const $ = (id) => document.getElementById(id);
+
+function el(tag, cls, text) {
+  const e = document.createElement(tag);
+  if (cls) e.className = cls;
+  if (text !== undefined) e.textContent = text;
+  return e;
+}
+
+function renderList() {
+  const list = $("list");
+  list.replaceChildren(...entries.map((e) => {
+    const row = el("div", "row" + (e.id === selected ? " sel" : ""));
+    row.append(
+      el("span", "muted", "#" + e.id),
+      el("span", null, e.method || "?"),
+      el("span", "path", e.path || e.peer),
+      el("span", e.status ? "s" + Math.floor(e.status / 100) : "muted", e.status ? String(e.status) : "..."),
+      el("span", "muted", e.duration_ms == null ? "open" : e.duration_ms + " ms"),
+    );
+    row.addEventListener("click", () => { selected = e.id; renderList(); renderDetail(); });
+    return row;
+  }));
+  $("count").textContent = entries.length + " captured";
+}
+
+function renderDetail() {
+  const d = $("detail");
+  const e = entries.find((x) => x.id === selected);
+  if (!e) { d.replaceChildren(el("p", "muted", "Select a request.")); return; }
+  d.replaceChildren(
+    el("h2", null, "Request  (" + e.bytes_up + " bytes from " + e.peer + ")"),
+    el("pre", null, e.request_raw || "(nothing captured)"),
+    el("h2", null, "Response  (" + e.bytes_down + " bytes)"),
+    el("pre", null, e.response_raw || "(nothing captured)"),
+  );
+}
+
+async function refresh() {
+  try {
+    const r = await fetch("api/requests", { cache: "no-store" });
+    if (!r.ok) return;
+    entries = await r.json();
+    renderList();
+    renderDetail();
+  } catch (_) { /* server restarting; retry on next tick */ }
+}
+
+$("clear").addEventListener("click", async () => {
+  await fetch("api/clear", { method: "POST" });
+  selected = null;
+  refresh();
+});
+refresh();
+setInterval(refresh, 1000);
+</script>
+</body>
+</html>

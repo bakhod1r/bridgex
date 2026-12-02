@@ -1,0 +1,3 @@
+#!/bin/bash
+# Forced command for the CD key (authorized_keys): only the version tag is accepted.
+exec sudo /usr/local/sbin/bridgex-deploy "${SSH_ORIGINAL_COMMAND:-}"

@@ -1,0 +1,45 @@
+[workspace]
+resolver = "2"
+members = ["crates/bridgex-proto", "crates/bridgex-server", "crates/bridgex-client", "crates/bridgex-debug"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.80"
+license = "MIT"
+repository = "https://github.com/bakhod1r/bridgex"
+
+[workspace.dependencies]
+bytes = "1.7"
+rand = "0.8"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+thiserror = "1.0"
+tokio = { version = "1.40", features = ["full"] }
+tokio-util = { version = "0.7", features = ["rt"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+httparse = "1.9"
+dashmap = "6.1"
+toml = "0.8"
+clap = { version = "4.5", features = ["derive", "env"] }
+anyhow = "1.0"
+subtle = "2.6"
+sha2 = "0.10"
+hex = "0.4"
+tempfile = "3.12"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+rustls-pemfile = "2.1"
+webpki-roots = "1"
+rcgen = { version = "0.13", default-features = false, features = ["ring", "pem"] }
+prometheus = { version = "0.14", default-features = false }
+hyper = { version = "1.5", default-features = false, features = ["server", "http1"] }
+hyper-util = { version = "0.1", default-features = false, features = ["tokio"] }
+http-body-util = "0.1"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-manual-roots"] }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true

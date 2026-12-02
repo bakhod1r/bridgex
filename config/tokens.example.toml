@@ -1,0 +1,4 @@
+# token_sha256 = sha256 hex of the token, e.g. `printf %s secret | shasum -a 256`
+[[user]]
+id = "alice"
+token_sha256 = "2bb80d537b1da3e38bd30361aa855686bde0eacd7162fef6a25fe97bf527a25b"

@@ -1,0 +1,20 @@
+# Host networking: every tunnel opens its own private/public port, so publishing
+# the whole 40000-41999 range through the Docker bridge is impractical.
+# Linux only. The container runs as non-root: config/server.docker.toml serves HTTP on
+# 127.0.0.1:8081 for the nginx edge proxy on the same host (which terminates HTTPS on 443),
+# control on 0.0.0.0:4321 over TLS, private ports 40000-40999 (TLS) and public TCP ports
+# 41000-41999. Open 4321 and both ranges in the firewall; keep 8081 private.
+services:
+  bridgex:
+    image: ghcr.io/bakhod1r/bridgex-server:latest
+    container_name: bridgex
+    restart: unless-stopped
+    network_mode: host
+    volumes:
+      - ./config/server.docker.toml:/etc/bridgex/server.toml:ro
+      - ./config/tokens.example.toml:/etc/bridgex/tokens.toml:ro
+      # Certificate for the control host (required: control/data TLS is on when it is set).
+      - /etc/letsencrypt/live/example.com:/etc/bridgex/tls:ro
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]

@@ -1,0 +1,211 @@
+name: release
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+env:
+  CARGO_TERM_COLOR: always
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo fmt --all --check
+      - run: cargo clippy --workspace --all-targets -- -D warnings
+      - run: cargo test --workspace
+
+  build:
+    needs: test
+    name: build ${{ matrix.target }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { target: x86_64-unknown-linux-musl, os: ubuntu-latest, cross: false, client_only: false }
+          - { target: aarch64-unknown-linux-musl, os: ubuntu-latest, cross: true, client_only: false }
+          - { target: x86_64-apple-darwin, os: macos-latest, cross: false, client_only: false }
+          - { target: aarch64-apple-darwin, os: macos-latest, cross: false, client_only: false }
+          - { target: x86_64-pc-windows-msvc, os: windows-latest, cross: false, client_only: true }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+      - name: Install musl tools
+        if: matrix.target == 'x86_64-unknown-linux-musl'
+        run: sudo apt-get update && sudo apt-get install -y musl-tools
+      - name: Install cross
+        if: matrix.cross
+        run: cargo install cross --locked --version 0.2.5
+      - name: Select packages
+        shell: bash
+        run: |
+          if [ "${{ matrix.client_only }}" = "true" ]; then
+            echo "PKGS=-p bridgex-client -p bridgex-debug" >> "$GITHUB_ENV"
+            echo "BINS=bridgex bridgex-debug" >> "$GITHUB_ENV"
+          else
+            echo "PKGS=-p bridgex-server -p bridgex-client -p bridgex-debug" >> "$GITHUB_ENV"
+            echo "BINS=bridgex-server bridgex bridgex-debug" >> "$GITHUB_ENV"
+          fi
+      - name: Build
+        shell: bash
+        run: |
+          tool=cargo
+          if [ "${{ matrix.cross }}" = "true" ]; then tool=cross; fi
+          $tool build --release --locked --target ${{ matrix.target }} $PKGS
+      - name: Package
+        shell: bash
+        run: |
+          name="bridgex-${{ matrix.target }}"
+          mkdir "$name"
+          ext=""
+          if [ "${{ matrix.os }}" = "windows-latest" ]; then ext=".exe"; fi
+          for b in $BINS; do
+            cp "target/${{ matrix.target }}/release/${b}${ext}" "$name/"
+          done
+          cp LICENSE README.md "$name/"
+          if [ -z "$ext" ]; then
+            tar czf "$name.tar.gz" "$name"
+            echo "ASSET=$name.tar.gz" >> "$GITHUB_ENV"
+          else
+            7z a "$name.zip" "$name" > /dev/null
+            echo "ASSET=$name.zip" >> "$GITHUB_ENV"
+          fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.target }}
+          path: ${{ env.ASSET }}
+          if-no-files-found: error
+
+  checksums:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: SHA256SUMS
+        working-directory: dist
+        run: sha256sum bridgex-* > SHA256SUMS && cat SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: SHA256SUMS
+          path: dist/SHA256SUMS
+      - name: Publish GitHub release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*
+          generate_release_notes: true
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  docker:
+    needs: test
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-qemu-action@v3
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        if: startsWith(github.ref, 'refs/tags/v')
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ghcr.io/bakhod1r/bridgex-server
+          tags: |
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=raw,value=latest,enable=${{ startsWith(github.ref, 'refs/tags/v') }}
+            type=sha,enable=${{ !startsWith(github.ref, 'refs/tags/v') }}
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          push: ${{ startsWith(github.ref, 'refs/tags/v') }}
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+  # CD: runs only for v* tags, after the image is pushed. No registry credentials on the server:
+  # the image is pulled here and streamed over SSH to a forced-command key that can only deploy.
+  deploy:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [docker, build]
+    runs-on: ubuntu-latest
+    environment: production
+    permissions:
+      contents: read
+      packages: read
+    concurrency: { group: deploy-production, cancel-in-progress: false }
+    steps:
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Set up SSH
+        run: |
+          install -m 700 -d ~/.ssh
+          printf '%s\n' "${{ secrets.DEPLOY_SSH_KEY }}" > ~/.ssh/deploy_key
+          chmod 600 ~/.ssh/deploy_key
+          printf '%s\n' "${{ secrets.DEPLOY_KNOWN_HOSTS }}" > ~/.ssh/known_hosts
+      - name: Deploy
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          image="ghcr.io/bakhod1r/bridgex-server:${version}"
+          docker pull --platform linux/amd64 "$image"
+          docker save "$image" | ssh -i ~/.ssh/deploy_key -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes \
+            "${{ secrets.DEPLOY_USER }}@${{ secrets.DEPLOY_HOST }}" "$version"
+      - name: Smoke test
+        run: |
+          code=$(curl -s -o /dev/null -w '%{http_code}' --retry 5 --retry-delay 3 --retry-all-errors "https://smoke.${{ secrets.DEPLOY_DOMAIN }}/")
+          [ "$code" = 404 ] || { echo "unexpected status $code" >&2; exit 1; }
+
+  # Updates the Homebrew tap (bakhod1r/homebrew-bridgex) with the new release's checksums.
+  # Needs the repo secret TAP_TOKEN: a fine-grained PAT with contents:write on the tap repo only.
+  homebrew:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: checksums
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: bakhod1r/homebrew-bridgex
+          token: ${{ secrets.TAP_TOKEN }}
+          path: tap
+      - name: Generate formula
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          mkdir -p tap/Formula
+          scripts/gen-formula.sh "$GITHUB_REF_NAME" > tap/Formula/bridgex.rb
+          cat tap/Formula/bridgex.rb
+      - name: Push
+        working-directory: tap
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add Formula/bridgex.rb
+          git diff --cached --quiet || git commit -m "bridgex ${GITHUB_REF_NAME}"
+          git push
