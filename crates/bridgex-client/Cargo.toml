@@ -16,7 +16,7 @@ path = "src/main.rs"
 bridgex-proto = { path = "../bridgex-proto" }
 anyhow.workspace = true
 clap.workspace = true
-dirs = "5.0"
+dirs = "7.0"
 rand.workspace = true
 rustls.workspace = true
 rustls-pemfile.workspace = true
