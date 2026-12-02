@@ -53,7 +53,10 @@ async fn sighup_reloads_the_certificate() {
 
     let start = Instant::now();
     while served().await != leaf(&new.cert_pem) {
-        assert!(start.elapsed() < Duration::from_secs(5), "SIGHUP not applied");
+        assert!(
+            start.elapsed() < Duration::from_secs(5),
+            "SIGHUP not applied"
+        );
         sleep(Duration::from_millis(50)).await;
     }
 }

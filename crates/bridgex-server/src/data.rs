@@ -106,7 +106,12 @@ fn claim(tunnel: &Tunnel, pair: &Pair) -> Result<PendingConn, PairError> {
     Ok(p)
 }
 
-async fn pair(sock: TcpStream, unpaired: OwnedSemaphorePermit, tunnel: Arc<Tunnel>, sh: Arc<Shared>) {
+async fn pair(
+    sock: TcpStream,
+    unpaired: OwnedSemaphorePermit,
+    tunnel: Arc<Tunnel>,
+    sh: Arc<Shared>,
+) {
     let (reader, pair) = match handshake_and_read(sock, &sh).await {
         Ok(v) => v,
         Err(e) => {

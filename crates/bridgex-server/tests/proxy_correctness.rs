@@ -12,14 +12,19 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::time::timeout;
 
 fn trust_loopback(cfg: &mut bridgex_server::Config) {
-    cfg.trusted_proxies = vec!["127.0.0.1/32".parse().unwrap(), "10.0.0.0/8".parse().unwrap()];
+    cfg.trusted_proxies = vec![
+        "127.0.0.1/32".parse().unwrap(),
+        "10.0.0.0/8".parse().unwrap(),
+    ];
 }
 
 #[tokio::test]
 async fn tunnel_opened_reports_https_behind_a_tls_proxy() {
     let behind_proxy = spawn_server(|c| c.public_https = Some(true)).await;
     assert!(behind_proxy.https.is_none());
-    let (_c, o) = open(behind_proxy.control, Some("foo"), TOKEN).await.unwrap();
+    let (_c, o) = open(behind_proxy.control, Some("foo"), TOKEN)
+        .await
+        .unwrap();
     assert!(o.tls, "public_https = true must reach the client");
 
     let plain = spawn_server(|_| {}).await;
@@ -120,7 +125,10 @@ async fn trusted_proxy_keepalive_is_rewritten_to_close_and_cannot_reach_another_
     assert!(resp.contains("foo-app|GET /a"), "{resp}");
     assert!(resp.contains("Connection: close"), "app saw: {resp}");
     assert!(!resp.contains("keep-alive"), "app saw: {resp}");
-    assert!(!resp.contains("bar-app"), "second request leaked across tunnels: {resp}");
+    assert!(
+        !resp.contains("bar-app"),
+        "second request leaked across tunnels: {resp}"
+    );
 }
 
 #[tokio::test]

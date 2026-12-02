@@ -167,7 +167,9 @@ mod tests {
         .await
         .unwrap();
         assert!(
-            lines.iter().any(|l| l.starts_with("<- ") && l.contains("\"welcome\"")),
+            lines
+                .iter()
+                .any(|l| l.starts_with("<- ") && l.contains("\"welcome\"")),
             "{lines:?}"
         );
     }

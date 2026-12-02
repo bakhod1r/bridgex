@@ -353,7 +353,9 @@ pub async fn run(cfg: Config, shutdown: CancellationToken) -> Result<(), ServerE
     }
     let auth = Arc::new(ChainAuth::new(backends));
     let server = Arc::new(start(cfg, auth, shutdown).await?);
-    server.spawn_sighup_tls_reload().map_err(ServerError::Signal)?;
+    server
+        .spawn_sighup_tls_reload()
+        .map_err(ServerError::Signal)?;
     server.wait().await;
     Ok(())
 }

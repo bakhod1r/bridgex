@@ -1,5 +1,8 @@
 <p align="center">
-  <img src="docs/assets/logo-card.png" alt="bridgex" width="360">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/logo-dark.png">
+    <img src="docs/assets/logo-light.png" alt="bridgex" width="300">
+  </picture>
 </p>
 
 <p align="center"><b>Self-hosted tunnels in Rust.</b> Put a service on your laptop at
@@ -144,6 +147,15 @@ server {
 }
 ```
 
+Set `public_https = true` in `server.toml` (the shipped container config does) so clients print
+`https://` URLs even though bridgex itself serves no HTTPS port.
+
+> **Never enable upstream keepalive to bridgex** (`upstream { keepalive N; }` together with
+> `proxy_set_header Connection "";`). bridgex routes a connection by the `Host` of its first
+> request, so a reused connection would send other visitors' requests to the wrong tunnel.
+> For peers in `trusted_proxies` bridgex rewrites every request head to `Connection: close`
+> (WebSocket upgrades excepted) as a safety net, but do not rely on it.
+
 ### Client
 
 ```sh
@@ -172,12 +184,14 @@ GitHub login (needs a `[github]` section on the server):
 | Key | Default | Meaning |
 |---|---|---|
 | `domain` | required | Base domain; tunnels live at `<sub>.<domain>` |
-| `tokens_file` | required | TOML list of `[[user]] id`, `token_sha256` (reloaded on `SIGHUP`) |
+| `tokens_file` | required | TOML list of `[[user]] id`, `token_sha256` (reloaded on `SIGHUP`, together with the TLS certificate) |
 | `control_addr` | `0.0.0.0:4321` | Client control listener |
 | `http_addr` | `0.0.0.0:80` | Public HTTP listener |
 | `tls_cert`, `tls_key` | unset | PEM chain and key, set together; enable TLS on control and data ports |
 | `control_tls` | `true` if `tls_cert` set | TLS for control and private data listeners; `false` is dev only |
 | `https_addr` | unset | HTTPS listener (needs `tls_cert`/`tls_key`); omit behind a TLS-terminating proxy |
+| `public_https` | `true` if `https_addr` set | Report tunnel URLs as `https://` to clients; set `true` behind a TLS-terminating proxy |
+| `tls_reload_secs` | `0` (off) | Poll `tls_cert`/`tls_key` mtimes this often and hot-reload on change; `SIGHUP` always reloads |
 | `trusted_proxies` | `[]` | CIDRs (or bare IPs) whose `X-Forwarded-For/Proto/Host` are honored and extended |
 | `http_redirect` | `false` | Answer plain HTTP with 308 to HTTPS |
 | `admin_addr` | unset | `/metrics` (Prometheus) and `/healthz` |
@@ -193,12 +207,18 @@ GitHub login (needs a `[github]` section on the server):
 | `limits.heartbeat_secs` / `heartbeat_miss_limit` | 15 / 3 | Ping interval; drop after interval x limit of silence |
 | `limits.idle_timeout_secs` | 600 | Close spliced connections silent this long |
 | `limits.control_conns_per_min` | 10 | Per-IP control connection rate; `0` disables |
+| `limits.unpaired_data_conns_per_tunnel` | `2 x conns_per_tunnel` | Private-port sockets per tunnel that have not paired yet; extra sockets are closed at once |
 | `limits.shutdown_grace_secs` | 30 | In-flight transfers get this long on shutdown |
 | `[github]` | disabled | `enabled`, `allowed_users`, `allowed_orgs`, `allow_any_user`, `cache_ttl_secs` |
 
 CLI overrides: `--domain --control-addr --http-addr --https-addr --admin-addr --tokens-file`.
 Metrics: `bridgex_tunnels_active`, `bridgex_public_conns_total`, `bridgex_pending_conns`,
-`bridgex_bytes_total`, `bridgex_pair_latency_seconds`, `bridgex_auth_failures_total`, ...
+`bridgex_bytes_total`, `bridgex_pair_latency_seconds`, `bridgex_auth_failures_total`,
+`bridgex_data_conns_rejected_total{reason="cap|timeout|bad_pair"}`, ...
+
+Certificate renewal: after certbot writes the new `tls_cert`/`tls_key`, send `SIGHUP` (or set
+`tls_reload_secs`). New TLS connections get the new certificate at once; open tunnels are not
+dropped. A bad file is logged and the previous certificate stays active.
 
 ## Security notes
 
@@ -209,14 +229,17 @@ Metrics: `bridgex_tunnels_active`, `bridgex_public_conns_total`, `bridgex_pendin
   secrets and rotate on exposure.
 - `trusted_proxies`: a peer inside these CIDRs (your nginx) may set `X-Forwarded-For`
   (the peer address is appended to the chain), `X-Forwarded-Proto` and `X-Forwarded-Host`.
-  Never list networks that untrusted clients can reach, or they can spoof their address.
+  The visitor address reported to the client (and logged) is the right-most
+  `X-Forwarded-For` hop outside `trusted_proxies`. Never list networks that untrusted clients
+  can reach, or they can spoof their address.
 - Private data ports are reachable by anyone (TLS protects the traffic, not who may connect). Pairing is guarded by a random, single-use
   64-bit connection id, a tunnel-id check and a short window (`pending_timeout_secs`).
 - Limits: per-user tunnel cap, per-tunnel connection cap, HTTP head cap, handshake and
   pairing timeouts, per-IP control-connection rate limit, idle timeout.
 - HTTP routing reads the `Host` header of the first request on each public connection;
   later keep-alive requests on that connection reuse the same tunnel.
-- Keep `admin_addr` on loopback or an internal network; `/metrics` is unauthenticated.
+- Keep `admin_addr` on loopback or an internal network; `/metrics` is unauthenticated (the
+  container config binds it to `127.0.0.1:9090`).
 - Anything you tunnel is public. Do not expose services without their own auth.
 - With `allow_unverified_cname = true`, any client may claim any hostname that points at
   your server; leave it off unless you trust all users.
@@ -227,16 +250,17 @@ HTTP inspector: a recording proxy with a web UI (history, request/response heads
 status, size, duration).
 
 ```sh
-bridgex-debug inspect --upstream 127.0.0.1:3000      # proxy :8081, UI http://127.0.0.1:4040/
-bridgex --server tunnel.example.com:4321 http 8081   # tunnel the proxy, not the app
+bridgex-debug inspect --upstream 127.0.0.1:3000      # proxy :8090, UI http://127.0.0.1:4040/
+bridgex --server tunnel.example.com:4321 http 8090   # tunnel the proxy, not the app
 ```
 
 Only the first request/response of each connection is parsed and the capture is capped
 (`--capture-bytes`). Captures can contain secrets: keep the UI on loopback.
 
 Protocol dump: `bridgex-debug frames tunnel.example.com:4321 [--token T --subdomain S]`
-prints each decoded control frame. It speaks plaintext only, so it works against dev servers
-with `control_tls = false`, not TLS-enabled production servers.
+prints each decoded control frame. Same transport rules as the client: TLS by default (plain
+only for loopback hosts), `--ca-cert FILE` trusts an extra CA, `--insecure-plaintext` talks
+plaintext to a non-loopback dev server with `control_tls = false`.
 
 ## Development
 

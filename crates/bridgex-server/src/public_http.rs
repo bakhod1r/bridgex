@@ -519,7 +519,8 @@ mod tests {
 
     #[tokio::test]
     async fn client_ip_is_rightmost_untrusted_hop_for_trusted_peers_only() {
-        let raw = b"GET / HTTP/1.1\r\nHost: a.test\r\nX-Forwarded-For: 198.51.100.4, 10.0.0.2\r\n\r\n";
+        let raw =
+            b"GET / HTTP/1.1\r\nHost: a.test\r\nX-Forwarded-For: 198.51.100.4, 10.0.0.2\r\n\r\n";
         let head = head_of(raw).await;
         let ip = |peer: &str, inject| {
             rewrite_head(&head, peer.parse().unwrap(), "http", &proxies(), inject).client_ip
@@ -534,7 +535,13 @@ mod tests {
         // A spoofed left-most hop does not win over the right-most untrusted one.
         let raw = b"GET / HTTP/1.1\r\nHost: a.test\r\nX-Forwarded-For: 6.6.6.6, 198.51.100.4\r\n\
             X-Forwarded-For: 10.0.0.2\r\n\r\n";
-        let r = rewrite_head(&head_of(raw).await, "127.0.0.1".parse().unwrap(), "http", &proxies(), true);
+        let r = rewrite_head(
+            &head_of(raw).await,
+            "127.0.0.1".parse().unwrap(),
+            "http",
+            &proxies(),
+            true,
+        );
         assert_eq!(r.client_ip, want);
         // All hops trusted, junk, or absent: fall back to the peer.
         for xff in ["10.0.0.2", "unknown", ""] {
@@ -546,18 +553,23 @@ mod tests {
                 &proxies(),
                 true,
             );
-            assert_eq!(r.client_ip, "127.0.0.1".parse::<IpAddr>().unwrap(), "{xff:?}");
+            assert_eq!(
+                r.client_ip,
+                "127.0.0.1".parse::<IpAddr>().unwrap(),
+                "{xff:?}"
+            );
         }
     }
 
     #[tokio::test]
     async fn trusted_proxy_head_is_forced_to_connection_close() {
-        let rewrite = |raw: &'static [u8], peer: &str, inject| async move {
+        let rewrite = |raw: &'static [u8], peer: &'static str, inject: bool| async move {
             let head = head_of(raw).await;
             let out = rewrite_head(&head, peer.parse().unwrap(), "http", &proxies(), inject).bytes;
             String::from_utf8(out.to_vec()).unwrap()
         };
-        let raw: &[u8] = b"POST / HTTP/1.1\r\nHost: a.test\r\nConnection: keep-alive\r\nKeep-Alive: 5\r\n\
+        let raw: &[u8] =
+            b"POST / HTTP/1.1\r\nHost: a.test\r\nConnection: keep-alive\r\nKeep-Alive: 5\r\n\
             connection: TE\r\n\r\nBODY";
         for inject in [true, false] {
             let text = rewrite(raw, "127.0.0.1", inject).await;
@@ -573,11 +585,16 @@ mod tests {
         let ws: &[u8] = b"GET /ws HTTP/1.1\r\nHost: a.test\r\nUpgrade: websocket\r\n\
             Connection: keep-alive, Upgrade\r\n\r\n";
         let text = rewrite(ws, "127.0.0.1", true).await;
-        assert!(text.contains("Connection: keep-alive, Upgrade\r\n"), "{text}");
+        assert!(
+            text.contains("Connection: keep-alive, Upgrade\r\n"),
+            "{text}"
+        );
         assert!(!text.contains("Connection: close"), "{text}");
         // `Upgrade` without a matching `Connection` token is not an upgrade.
         let bogus: &[u8] = b"GET / HTTP/1.1\r\nHost: a.test\r\nUpgrade: websocket\r\n\r\n";
-        assert!(rewrite(bogus, "127.0.0.1", true).await.contains("Connection: close"));
+        assert!(rewrite(bogus, "127.0.0.1", true)
+            .await
+            .contains("Connection: close"));
         // Untrusted peers keep their Connection header.
         let text = rewrite(raw, "203.0.113.9", true).await;
         assert!(text.contains("Connection: keep-alive\r\n"), "{text}");
@@ -671,7 +688,14 @@ mod tests {
         let (mut a, mut b) = duplex(1024);
         a.write_all(raw).await.unwrap();
         let head = read_head(&mut b, 16384).await.unwrap();
-        let out = rewrite_head(&head, "127.0.0.1".parse().unwrap(), "http", &proxies(), true).bytes;
+        let out = rewrite_head(
+            &head,
+            "127.0.0.1".parse().unwrap(),
+            "http",
+            &proxies(),
+            true,
+        )
+        .bytes;
         assert_eq!(
             String::from_utf8(out.to_vec()).unwrap(),
             "GET / HTTP/1.1\r\nHost: 127.0.0.1:8081\r\nAccept: */*\r\nConnection: close\r\n\

@@ -24,7 +24,10 @@ async fn rejected(srv: &TestServer, reason: &str) -> u64 {
 async fn wait_rejected(srv: &TestServer, reason: &str, want: u64) {
     let start = Instant::now();
     while rejected(srv, reason).await != want {
-        assert!(start.elapsed() < Duration::from_secs(8), "{reason} != {want}");
+        assert!(
+            start.elapsed() < Duration::from_secs(8),
+            "{reason} != {want}"
+        );
         sleep(Duration::from_millis(25)).await;
     }
 }
@@ -91,10 +94,14 @@ async fn bad_pair_frames_are_counted() {
     let srv = spawn_server(|_| {}).await;
     let (_c, o) = open(srv.control, Some("foo"), TOKEN).await.unwrap();
     // Wrong frame type, then a well-formed Pair that matches nothing.
-    let mut s = TcpStream::connect(("127.0.0.1", o.private_port)).await.unwrap();
+    let mut s = TcpStream::connect(("127.0.0.1", o.private_port))
+        .await
+        .unwrap();
     write_frame(&mut s, &ClientMsg::Close).await.unwrap();
     assert!(closed_within(&mut s, Duration::from_secs(2)).await);
-    let mut s = TcpStream::connect(("127.0.0.1", o.private_port)).await.unwrap();
+    let mut s = TcpStream::connect(("127.0.0.1", o.private_port))
+        .await
+        .unwrap();
     write_frame(
         &mut s,
         &Pair {
@@ -112,7 +119,9 @@ async fn bad_pair_frames_are_counted() {
 async fn silent_data_socket_is_dropped_at_the_pair_deadline() {
     let srv = spawn_server(|_| {}).await;
     let (_c, o) = open(srv.control, Some("foo"), TOKEN).await.unwrap();
-    let mut s = TcpStream::connect(("127.0.0.1", o.private_port)).await.unwrap();
+    let mut s = TcpStream::connect(("127.0.0.1", o.private_port))
+        .await
+        .unwrap();
     let start = Instant::now();
     assert!(closed_within(&mut s, Duration::from_secs(8)).await);
     let waited = start.elapsed();

@@ -173,7 +173,10 @@ async fn mtime_poll_picks_up_replaced_files() {
         if served(f.srv.control, &[&f.a, &f.b]).await == der(&f.b) {
             break;
         }
-        assert!(start.elapsed() < Duration::from_secs(8), "poll never reloaded");
+        assert!(
+            start.elapsed() < Duration::from_secs(8),
+            "poll never reloaded"
+        );
         sleep(Duration::from_millis(100)).await;
     }
 }
