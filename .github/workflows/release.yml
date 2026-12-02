@@ -186,6 +186,7 @@ jobs:
     if: startsWith(github.ref, 'refs/tags/v')
     needs: checksums
     runs-on: ubuntu-latest
+    continue-on-error: true   # stays green until the tap repo and TAP_TOKEN exist
     steps:
       - uses: actions/checkout@v4
       - uses: actions/checkout@v4
