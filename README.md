@@ -13,6 +13,15 @@
   <a href="https://bakhod1r.github.io/bridgex/"><img alt="docs" src="https://img.shields.io/badge/site-bridgex-orange"></a>
 </p>
 
+<p align="center">
+  <a href="#quick-start">Quick start</a> ·
+  <a href="#run-your-own-server">Run a server</a> ·
+  <a href="#how-it-works">How it works</a> ·
+  <a href="#configuration-reference-servertoml">Config</a> ·
+  <a href="#security-notes">Security</a> ·
+  <a href="#debug-tools-bridgex-debug">Debug tools</a>
+</p>
+
 ## Features
 
 - **HTTP and raw TCP tunnels**: subdomains, WebSocket upgrades, any TCP protocol (SSH, databases).
@@ -23,91 +32,62 @@
 - **Request inspector** (`bridgex-debug`) to see every request that goes through a tunnel.
 - **Auth**: token file or GitHub login with allow-lists.
 
-## 30-second start
+## Quick start
+
+You need a bridgex server (yours or a friend's: see [Run your own server](#run-your-own-server)) and its token.
+
+**1. Install the client**
+
+| Platform | Command |
+|---|---|
+| macOS / Linux | `curl -fsSL https://bakhod1r.github.io/bridgex/install.sh \| sh` |
+| Windows (PowerShell) | `irm https://bakhod1r.github.io/bridgex/install.ps1 \| iex` |
+| Homebrew | `brew install bakhod1r/bridgex/bridgex` |
+| Cargo | `cargo install --locked --git https://github.com/bakhod1r/bridgex bridgex-client` |
+| Manual | download the archive from [Releases](https://github.com/bakhod1r/bridgex/releases), verify it against `SHA256SUMS`, put `bridgex` on your `PATH` |
+
+The installers verify the SHA-256 checksum and refuse to install on a mismatch.
+
+**2. Save the token and open a tunnel**
 
 ```sh
-curl -fsSL https://bakhod1r.github.io/bridgex/install.sh | sh     # macOS / Linux
-# Windows (PowerShell):  irm https://bakhod1r.github.io/bridgex/install.ps1 | iex
-# or: brew install bakhod1r/bridgex/bridgex
-bridgex --server tunnel.example.com:4321 auth <TOKEN>
-bridgex --server tunnel.example.com:4321 http 3000 -s myapp     # https://myapp.tunnel.example.com
+bridgex --server tunnel.example.com:4321 auth <TOKEN>             # saved with 0600 permissions
+bridgex --server tunnel.example.com:4321 http 3000                # random subdomain
+bridgex --server tunnel.example.com:4321 http 3000 -s myapp       # stable subdomain
+bridgex --server tunnel.example.com:4321 tcp 22                   # raw TCP on a public port
 ```
 
-Details for running your own server are below.
+The client uses TLS for the control and data connections by default (certificates are
+verified against the web PKI, SNI is the server host). Plaintext is only used for loopback
+servers or with `--insecure-plaintext` (`BRIDGEX_INSECURE_PLAINTEXT`, or
+`insecure_plaintext = true` in the client config): dev and tests only, the token and all
+traffic are then unencrypted. `--ca-cert <pem>` (`BRIDGEX_CA_CERT`) adds a trusted root for
+a private CA or self-signed server certificate, and turns TLS on for loopback too.
 
-## How it works
+Flags beat env (`BRIDGEX_SERVER`, `BRIDGEX_TOKEN`, `BRIDGEX_CONFIG`), which beat the
+config file. The client reconnects with backoff and re-requests the same subdomain;
+`--no-reconnect` disables that. Bad tokens exit with code 2 and are not retried.
 
-```
- browser --HTTP(S)--> server :80/:443 --(Host lookup)--> tunnel
-                           |                               |
-                           |  ConnectionReceived{id}       | control conn (:4321)
-                           v                               v
-                     pending map <-- data conn <-- client --> localhost:PORT
-                     (id -> socket)   (Pair{id}, private port)
-```
+GitHub login (needs a `[github]` section on the server):
+`bridgex auth --github --github-client-id <id>`.
 
-1. The client opens a control connection (`Hello`, `OpenTunnel`) and gets a hostname and a
-   private data port.
-2. For each public connection the server parks the socket under a random 64-bit id and
-   sends `ConnectionReceived` on the control connection.
-3. The client dials your local service and the server's private port, sends `Pair{id}`,
-   and the server splices the two sockets.
+## Run your own server
 
-Control frames are a `u32` big-endian length plus JSON (max 64 KiB); everything after
-`Pair` is raw bytes, so WebSockets and any TCP protocol work.
+**You need:** a Linux box, a domain with a wildcard DNS record, and a TLS certificate for it.
 
-## Install
+1. **DNS:** `*.tunnel.example.com A <server ip>` and `tunnel.example.com A <server ip>` (the control host).
+2. **TLS certificate** covering both names (a wildcard certificate needs the DNS-01 challenge).
+   It encrypts the control port and the private data ports, so tokens and tunneled traffic never
+   cross the network in plaintext.
+3. **Firewall:** open `4321` (control), the private data range and the public TCP range
+   (defaults `20000-29999` and `30000-39999`; `40000-40999` and `41000-41999` in the Docker and
+   systemd examples), plus `80`/`443` or your reverse proxy's ports.
 
-Prebuilt binaries and `SHA256SUMS` are attached to each
-[GitHub release](https://github.com/bakhod1r/bridgex/releases)
-(linux x86_64/aarch64 musl, macOS x86_64/aarch64, windows x86_64 client only):
+### One command (Linux, systemd)
 
 ```sh
-tar xzf bridgex-x86_64-unknown-linux-musl.tar.gz
-sha256sum -c --ignore-missing SHA256SUMS
-sudo install bridgex-*/bridgex bridgex-*/bridgex-server /usr/local/bin/
-```
-
-From source (Rust 1.80+):
-
-```sh
-cargo install --locked --git https://github.com/bakhod1r/bridgex bridgex-client bridgex-server
-```
-
-Homebrew: `brew install bakhod1r/bridgex/bridgex`.
-
-Server image: `docker pull ghcr.io/bakhod1r/bridgex-server`.
-
-## Quickstart
-
-### Server
-
-1. DNS: `*.tunnel.example.com A <server ip>` (and the apex if you want it).
-2. TLS: a certificate covering the control hostname (e.g. a wildcard for
-   `*.tunnel.example.com`; also used for HTTPS if you enable `https_addr`). Set `tls_cert` and
-   `tls_key`: this encrypts the control port and the private data ports, so tokens and
-   tunneled traffic never cross the network in plaintext.
-3. Create a token and store only its hash:
-
-   ```sh
-   TOKEN=$(openssl rand -hex 24); echo "token: $TOKEN"
-   printf %s "$TOKEN" | shasum -a 256     # -> token_sha256 in tokens.toml
-   ```
-
-4. Copy `config/server.example.toml` and `config/tokens.example.toml`, edit, run:
-
-   ```sh
-   bridgex-server --config server.toml
-   ```
-
-Open the firewall for `80`/`443`, `4321`, and the private (`20000-29999`) and public TCP
-(`30000-39999`) port ranges. Docker: see `docker-compose.example.yml` (host networking,
-container name `bridgex`) and `config/server.docker.toml`.
-
-#### Install on Linux with one command (systemd)
-
-```sh
-curl -fsSL https://bakhod1r.github.io/bridgex/install-server.sh | sudo bash -s -- --domain tunnel.example.com \
+curl -fsSL https://bakhod1r.github.io/bridgex/install-server.sh | sudo bash -s -- \
+  --domain tunnel.example.com \
   --cert /etc/letsencrypt/live/tunnel.example.com/fullchain.pem \
   --key  /etc/letsencrypt/live/tunnel.example.com/privkey.pem
 ```
@@ -115,14 +95,37 @@ curl -fsSL https://bakhod1r.github.io/bridgex/install-server.sh | sudo bash -s -
 The script downloads the latest release (checksum verified) or uses a `bridgex-server` next to it
 (`--binary FILE` to pick one), creates an unprivileged `bridgex` user, writes `server.toml` and a
 hashed admin token (printed once), installs the hardened systemd unit and waits for `/healthz`.
-Re-running it upgrades the binary and keeps your config and tokens. Layout: `/opt/bridgex/{server.toml,tokens.toml,tls/}`,
-`/opt/bridgex/bin/bridgex-server` (symlink into `releases/<version>/`).
+Re-running it upgrades the binary and keeps your config and tokens.
+Layout: `/opt/bridgex/{server.toml,tokens.toml,tls/}`, `/opt/bridgex/bin/bridgex-server`
+(symlink into `releases/<version>/`). By default it listens for HTTP on `127.0.0.1:8081`
+for a reverse proxy ([nginx config below](#behind-an-nginx-edge-proxy)); pass `--http-addr 0.0.0.0:80`
+and grant the unit `CAP_NET_BIND_SERVICE` to serve directly.
+
+### Manual
+
+```sh
+TOKEN=$(openssl rand -hex 24); echo "token: $TOKEN"
+printf %s "$TOKEN" | shasum -a 256          # -> token_sha256 in tokens.toml
+cp config/server.example.toml server.toml   # set domain, tls_cert, tls_key
+cp config/tokens.example.toml tokens.toml
+bridgex-server --config server.toml
+```
+
+From source: `cargo install --locked --git https://github.com/bakhod1r/bridgex bridgex-server`.
+
+### Docker
+
+`docker-compose.example.yml` (host networking, container name `bridgex`) with
+`config/server.docker.toml`; image `ghcr.io/bakhod1r/bridgex-server`.
+
+### Deploys
 
 `deploy/bridgex-deploy` installs a new release from a `tar.gz` on stdin, restarts the unit,
-waits for `/healthz` and rolls back on failure; the release workflow calls it over a
-forced-command SSH key on `v*` tags.
+waits for `/healthz` and rolls back on failure. The release workflow calls it over a
+forced-command SSH key when a `v*` tag is pushed. Reload tokens and the certificate without a restart with
+`systemctl reload bridgex` (SIGHUP).
 
-#### Behind an nginx edge proxy
+### Behind an nginx edge proxy
 
 The container config serves HTTP on `127.0.0.1:8081` for nginx, control on `0.0.0.0:4321`
 (TLS), private ports `40000-40999` (TLS) and public TCP ports `41000-41999`. nginx
@@ -156,28 +159,26 @@ Set `public_https = true` in `server.toml` (the shipped container config does) s
 > For peers in `trusted_proxies` bridgex rewrites every request head to `Connection: close`
 > (WebSocket upgrades excepted) as a safety net, but do not rely on it.
 
-### Client
+## How it works
 
-```sh
-bridgex --server tunnel.example.com:4321 auth <TOKEN>   # saved with 0600 permissions
-bridgex --server tunnel.example.com:4321 http 3000                # random subdomain
-bridgex --server tunnel.example.com:4321 http 3000 -s myapp       # stable subdomain
-bridgex --server tunnel.example.com:4321 tcp 22                   # raw TCP on a public port
+```
+ browser --HTTP(S)--> server :80/:443 --(Host lookup)--> tunnel
+                           |                               |
+                           |  ConnectionReceived{id}       | control conn (:4321)
+                           v                               v
+                     pending map <-- data conn <-- client --> localhost:PORT
+                     (id -> socket)   (Pair{id}, private port)
 ```
 
-The client uses TLS for the control and data connections by default (certificates are
-verified against the web PKI, SNI is the server host). Plaintext is only used for loopback
-servers or with `--insecure-plaintext` (`BRIDGEX_INSECURE_PLAINTEXT`, or
-`insecure_plaintext = true` in the client config): dev and tests only, the token and all
-traffic are then unencrypted. `--ca-cert <pem>` (`BRIDGEX_CA_CERT`) adds a trusted root for
-a private CA or self-signed server certificate, and turns TLS on for loopback too.
+1. The client opens a control connection (`Hello`, `OpenTunnel`) and gets a hostname and a
+   private data port.
+2. For each public connection the server parks the socket under a random 64-bit id and
+   sends `ConnectionReceived` on the control connection.
+3. The client dials your local service and the server's private port, sends `Pair{id}`,
+   and the server splices the two sockets.
 
-Flags beat env (`BRIDGEX_SERVER`, `BRIDGEX_TOKEN`, `BRIDGEX_CONFIG`), which beat the
-config file. The client reconnects with backoff and re-requests the same subdomain;
-`--no-reconnect` disables that. Bad tokens exit with code 2 and are not retried.
-
-GitHub login (needs a `[github]` section on the server):
-`bridgex auth --github --github-client-id <id>`.
+Control frames are a `u32` big-endian length plus JSON (max 64 KiB); everything after
+`Pair` is raw bytes, so WebSockets and any TCP protocol work.
 
 ## Configuration reference (`server.toml`)
 
