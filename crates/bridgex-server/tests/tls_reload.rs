@@ -164,7 +164,6 @@ async fn reload_without_tls_is_a_noop() {
 #[tokio::test]
 async fn mtime_poll_picks_up_replaced_files() {
     let f = fixture(|c| c.tls_reload_secs = 1).await;
-    let tls = trusting(&[&f.a, &f.b]);
     assert_eq!(served(f.srv.control, &[&f.a, &f.b]).await, der(&f.a));
     // Let the watcher record the initial stamp before changing the files.
     sleep(Duration::from_millis(1200)).await;

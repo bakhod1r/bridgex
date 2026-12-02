@@ -19,11 +19,11 @@ use crate::ClientConfig;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Object-safe bundle of the stream traits both transports provide.
-pub(crate) trait Io: AsyncRead + AsyncWrite + Unpin + Send {}
+pub trait Io: AsyncRead + AsyncWrite + Unpin + Send {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send> Io for T {}
 
 /// A control or data connection, TLS-wrapped or plain.
-pub(crate) type BoxIo = Box<dyn Io>;
+pub type BoxIo = Box<dyn Io>;
 
 /// The host part of a `host:port` address (brackets of IPv6 literals removed).
 pub(crate) fn host_of(server: &str) -> &str {
@@ -51,7 +51,7 @@ pub(crate) fn use_tls(server: &str, insecure_plaintext: bool, has_ca: bool) -> b
 /// Connects (and optionally secures) streams to one server. Cheap to clone; clones share the
 /// TLS config, so data connections can resume the control connection's sessions.
 #[derive(Clone)]
-pub(crate) struct Dialer {
+pub struct Dialer {
     tls: Option<(TlsConnector, ServerName<'static>)>,
 }
 
@@ -65,18 +65,28 @@ impl std::fmt::Debug for Dialer {
 
 impl Dialer {
     pub(crate) async fn new(cfg: &ClientConfig) -> Result<Self, ClientError> {
-        let has_ca = cfg.ca_cert.is_some();
-        if !use_tls(&cfg.server, cfg.insecure_plaintext, has_ca) {
-            if !is_loopback_host(host_of(&cfg.server)) {
+        Self::for_server(&cfg.server, cfg.insecure_plaintext, cfg.ca_cert.as_deref()).await
+    }
+
+    /// Transport rules for `server` (`host:port`): TLS unless `insecure_plaintext` or a
+    /// loopback host without `ca_cert`; `ca_cert` adds trusted roots to the built-in web roots.
+    pub async fn for_server(
+        server: &str,
+        insecure_plaintext: bool,
+        ca_cert: Option<&Path>,
+    ) -> Result<Self, ClientError> {
+        let has_ca = ca_cert.is_some();
+        if !use_tls(server, insecure_plaintext, has_ca) {
+            if !is_loopback_host(host_of(server)) {
                 tracing::warn!(
-                    server = %cfg.server,
+                    server = %server,
                     "plaintext mode: token and tunneled traffic are NOT encrypted"
                 );
             }
             return Ok(Self { tls: None });
         }
         let mut roots = RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-        if let Some(path) = &cfg.ca_cert {
+        if let Some(path) = ca_cert {
             add_ca_file(&mut roots, path).await?;
         }
         let provider = Arc::new(tokio_rustls::rustls::crypto::ring::default_provider());
@@ -84,7 +94,7 @@ impl Dialer {
             .with_safe_default_protocol_versions()?
             .with_root_certificates(roots)
             .with_no_client_auth();
-        let host = host_of(&cfg.server);
+        let host = host_of(server);
         let name = ServerName::try_from(host.to_owned())
             .map_err(|_| ClientError::InvalidServerName(host.to_owned()))?;
         Ok(Self {
@@ -93,7 +103,7 @@ impl Dialer {
     }
 
     /// Secure a freshly connected socket (a no-op in plaintext mode).
-    pub(crate) async fn wrap(&self, tcp: TcpStream) -> io::Result<BoxIo> {
+    pub async fn wrap(&self, tcp: TcpStream) -> io::Result<BoxIo> {
         let Some((connector, name)) = &self.tls else {
             return Ok(Box::new(tcp));
         };

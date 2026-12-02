@@ -9,6 +9,7 @@ repository.workspace = true
 
 [dependencies]
 bridgex-proto = { path = "../bridgex-proto" }
+bridgex-client = { path = "../bridgex-client" }
 anyhow.workspace = true
 clap.workspace = true
 http-body-util.workspace = true
@@ -21,3 +22,8 @@ tokio.workspace = true
 tokio-util.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
+
+[dev-dependencies]
+rcgen.workspace = true
+tempfile.workspace = true
+tokio-rustls.workspace = true

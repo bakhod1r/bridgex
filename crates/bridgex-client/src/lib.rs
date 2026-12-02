@@ -31,6 +31,7 @@ use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
 pub use error::{ClientError, ConfigError};
+pub use transport::{BoxIo, Dialer, Io};
 
 /// What to expose.
 #[derive(Debug, Clone, PartialEq, Eq)]

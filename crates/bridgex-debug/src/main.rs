@@ -1,7 +1,7 @@
 //! bridgex debugging tools.
 //!
 //! * `inspect`: recording proxy with a web UI. Point a tunnel at its listen port instead of
-//!   your app (`bridgex http 8081`) and every request shows up at the UI address.
+//!   your app (`bridgex http 8090`) and every request shows up at the UI address.
 //! * `frames`: dump the control-protocol frames a server sends.
 
 #![forbid(unsafe_code)]
@@ -12,6 +12,7 @@ mod store;
 mod ui;
 
 use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -20,6 +21,9 @@ use clap::{Parser, Subcommand};
 use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
 use tracing_subscriber::EnvFilter;
+
+/// Default inspector proxy address; distinct from the server's usual `http_addr` port (8081).
+const DEFAULT_LISTEN: &str = "127.0.0.1:8090";
 
 #[derive(Parser)]
 #[command(name = "bridgex-debug", version)]
@@ -33,7 +37,7 @@ enum Command {
     /// Proxy to a local service and show captured HTTP exchanges in a web UI.
     Inspect {
         /// Address to accept proxied traffic on (point `bridgex http` here).
-        #[arg(long, default_value = "127.0.0.1:8081")]
+        #[arg(long, default_value = DEFAULT_LISTEN)]
         listen: SocketAddr,
         /// Local service to forward to (host:port).
         #[arg(long)]
@@ -61,6 +65,13 @@ enum Command {
         /// Stop after this many seconds.
         #[arg(long, default_value_t = 20)]
         seconds: u64,
+        /// PEM file with extra trusted root certificates (TLS is the default for non-loopback
+        /// servers; setting this also enables it on loopback).
+        #[arg(long)]
+        ca_cert: Option<PathBuf>,
+        /// Speak plaintext even to a non-loopback server (dev servers with `control_tls = false`).
+        #[arg(long)]
+        insecure_plaintext: bool,
     },
 }
 
@@ -81,9 +92,19 @@ async fn main() -> anyhow::Result<()> {
             token,
             subdomain,
             seconds,
+            ca_cert,
+            insecure_plaintext,
         } => {
+            let opts = frames::Options {
+                addr,
+                token,
+                subdomain,
+                duration: Duration::from_secs(seconds),
+                ca_cert,
+                insecure_plaintext,
+            };
             tokio::select! {
-                res = frames::run(&addr, token, subdomain, Duration::from_secs(seconds)) => res,
+                res = frames::run(opts, |line| eprintln!("{line}")) => res,
                 () = wait_for_signal() => Ok(()),
             }
         }
@@ -121,5 +142,28 @@ async fn main() -> anyhow::Result<()> {
             );
             Ok(())
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use clap::CommandFactory;
+
+    use super::*;
+
+    #[test]
+    fn inspect_listens_on_8090_by_default() {
+        let cli = Cli::try_parse_from(["bridgex-debug", "inspect", "--upstream", "x:1"]).unwrap();
+        let Command::Inspect { listen, .. } = cli.command else {
+            panic!("not inspect");
+        };
+        assert_eq!(listen, "127.0.0.1:8090".parse().unwrap());
+        let help = Cli::command()
+            .find_subcommand_mut("inspect")
+            .unwrap()
+            .render_help()
+            .to_string();
+        assert!(help.contains("8090"), "{help}");
+        assert!(!help.contains("8081"), "{help}");
     }
 }
