@@ -21,7 +21,7 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 httparse = "1.9"
 dashmap = "6.1"
-toml = "0.8"
+toml = "1.2"
 clap = { version = "4.5", features = ["derive", "env"] }
 anyhow = "1.0"
 subtle = "2.6"
