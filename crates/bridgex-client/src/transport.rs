@@ -139,6 +139,8 @@ async fn add_ca_file(roots: &mut RootCertStore, path: &Path) -> Result<(), Clien
 
 #[cfg(test)]
 mod tests {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
     use super::*;
 
     #[test]
@@ -160,5 +162,165 @@ mod tests {
         // A custom CA signals intent to use TLS even on loopback.
         assert!(use_tls("127.0.0.1:4321", false, true));
         assert!(!use_tls("127.0.0.1:4321", true, true));
+    }
+
+    fn self_signed() -> (String, rcgen::CertifiedKey) {
+        let ck = rcgen::generate_simple_self_signed(vec!["localhost".to_owned()]).unwrap();
+        (ck.cert.pem(), ck)
+    }
+
+    #[tokio::test]
+    async fn plaintext_dialer_passes_stream_through() {
+        let d = Dialer::for_server("127.0.0.1:1", false, None)
+            .await
+            .unwrap();
+        assert!(format!("{d:?}").contains("tls: false"));
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let tcp = TcpStream::connect(l.local_addr().unwrap()).await.unwrap();
+        let (mut srv, _) = l.accept().await.unwrap();
+        let mut wrapped = d.wrap(tcp).await.unwrap();
+        wrapped.write_all(b"hi").await.unwrap();
+        let mut buf = [0u8; 2];
+        srv.read_exact(&mut buf).await.unwrap();
+        assert_eq!(&buf, b"hi");
+    }
+
+    #[tokio::test]
+    async fn remote_host_gets_tls_dialer_even_without_ca() {
+        let d = Dialer::for_server("tunnel.example.com:4321", false, None)
+            .await
+            .unwrap();
+        assert!(format!("{d:?}").contains("tls: true"));
+    }
+
+    #[tokio::test]
+    async fn invalid_server_name_is_fatal() {
+        let err = Dialer::for_server("bad host name:1", false, None)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&err, ClientError::InvalidServerName(h) if h == "bad host name"),
+            "{err:?}"
+        );
+        assert!(err.is_fatal());
+    }
+
+    #[tokio::test]
+    async fn ca_file_missing_empty_and_garbage_are_fatal_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("none.pem");
+        let err = Dialer::for_server("127.0.0.1:1", false, Some(&missing))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&err, ClientError::CaCert { source, .. } if source.kind() == io::ErrorKind::NotFound),
+            "{err:?}"
+        );
+        assert!(err.to_string().contains("none.pem"));
+
+        let empty = dir.path().join("empty.pem");
+        std::fs::write(&empty, "no certificates in here\n").unwrap();
+        let err = Dialer::for_server("127.0.0.1:1", false, Some(&empty))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, ClientError::NoCaCerts(_)), "{err:?}");
+        assert!(err.is_fatal());
+
+        let bad = dir.path().join("bad.pem");
+        std::fs::write(
+            &bad,
+            "-----BEGIN CERTIFICATE-----\n!!!notbase64!!!\n-----END CERTIFICATE-----\n",
+        )
+        .unwrap();
+        let err = Dialer::for_server("127.0.0.1:1", false, Some(&bad))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&err, ClientError::CaCert { source, .. } if source.kind() == io::ErrorKind::InvalidData),
+            "{err:?}"
+        );
+
+        // Valid PEM but not a certificate the trust store accepts.
+        let notcert = dir.path().join("junk.pem");
+        std::fs::write(
+            &notcert,
+            "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n",
+        )
+        .unwrap();
+        let err = Dialer::for_server("127.0.0.1:1", false, Some(&notcert))
+            .await
+            .unwrap_err();
+        assert!(err.is_fatal(), "{err:?}");
+    }
+
+    #[tokio::test]
+    async fn tls_dialer_handshakes_only_with_trusted_ca() {
+        let (pem, ck) = self_signed();
+        let dir = tempfile::tempdir().unwrap();
+        let ca = dir.path().join("ca.pem");
+        std::fs::write(&ca, &pem).unwrap();
+
+        let key =
+            tokio_rustls::rustls::pki_types::PrivateKeyDer::try_from(ck.key_pair.serialize_der())
+                .unwrap();
+        let provider = Arc::new(tokio_rustls::rustls::crypto::ring::default_provider());
+        let server_cfg = tokio_rustls::rustls::ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(vec![ck.cert.der().clone()], key)
+            .unwrap();
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server_cfg));
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let Ok((s, _)) = l.accept().await else { return };
+                let acceptor = acceptor.clone();
+                tokio::spawn(async move {
+                    if let Ok(mut t) = acceptor.accept(s).await {
+                        let _ = t.write_all(b"ok").await;
+                        let _ = t.shutdown().await;
+                    }
+                });
+            }
+        });
+        let server = format!("localhost:{}", addr.port());
+
+        // Trusted: handshake succeeds and bytes flow.
+        let d = Dialer::for_server(&server, false, Some(&ca)).await.unwrap();
+        let tcp = TcpStream::connect(addr).await.unwrap();
+        let mut t = d.wrap(tcp).await.unwrap();
+        let mut got = String::new();
+        t.read_to_string(&mut got).await.unwrap();
+        assert_eq!(got, "ok");
+
+        // A different CA is not trusted for this server's certificate.
+        let (other_pem, _) = self_signed();
+        let other = dir.path().join("other.pem");
+        std::fs::write(&other, other_pem).unwrap();
+        let d = Dialer::for_server(&server, false, Some(&other))
+            .await
+            .unwrap();
+        let tcp = TcpStream::connect(addr).await.unwrap();
+        assert!(
+            d.wrap(tcp).await.is_err(),
+            "untrusted cert must be rejected"
+        );
+    }
+
+    #[tokio::test]
+    async fn tls_wrap_fails_when_peer_is_not_tls() {
+        let d = Dialer::for_server("tunnel.example.com:1", false, None)
+            .await
+            .unwrap();
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let tcp = TcpStream::connect(l.local_addr().unwrap()).await.unwrap();
+        let (mut srv, _) = l.accept().await.unwrap();
+        tokio::spawn(async move {
+            let _ = srv.write_all(b"HTTP/1.1 400 nope\r\n\r\n").await;
+            let _ = srv.shutdown().await;
+        });
+        assert!(d.wrap(tcp).await.is_err());
     }
 }

@@ -149,4 +149,229 @@ mod tests {
         assert!(!rej(ErrorCode::TunnelLimit).is_fatal());
         assert!(!ClientError::ServerClosed.is_fatal());
     }
+
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    use bridgex_proto::{write_frame, ClientMsg, Protocol, ServerMsg};
+
+    use crate::testutil::*;
+
+    async fn supervise_with(
+        cfg: &ClientConfig,
+        stop: &CancellationToken,
+    ) -> Result<(), ClientError> {
+        let (tx, _rx) = watch::channel(None);
+        tokio::time::timeout(Duration::from_secs(20), supervise(cfg, stop, &tx))
+            .await
+            .expect("supervise hung")
+    }
+
+    #[test]
+    fn only_subdomain_taken_counts_as_taken() {
+        let rej = |code| ClientError::Rejected {
+            code,
+            message: String::new(),
+        };
+        assert!(is_taken(&rej(ErrorCode::SubdomainTaken)));
+        assert!(!is_taken(&rej(ErrorCode::TunnelLimit)));
+        assert!(!is_taken(&ClientError::ServerClosed));
+    }
+
+    #[tokio::test]
+    async fn first_open_refusal_is_final_even_with_reconnect() {
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let seen = Arc::clone(&attempts);
+        let addr = fake_server_loop(move |_, mut rd, mut wr| {
+            let seen = Arc::clone(&seen);
+            async move {
+                seen.fetch_add(1, Ordering::SeqCst);
+                accept_hello(&mut rd, &mut wr, 30).await;
+                write_frame(
+                    &mut wr,
+                    &ServerMsg::Error {
+                        code: ErrorCode::TunnelLimit,
+                        message: "full".into(),
+                    },
+                )
+                .await
+                .unwrap();
+            }
+        })
+        .await;
+        let err = supervise_with(
+            &client_cfg(addr, Protocol::Http, true),
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                ClientError::Rejected {
+                    code: ErrorCode::TunnelLimit,
+                    ..
+                }
+            ),
+            "{err:?}"
+        );
+        assert_eq!(attempts.load(Ordering::SeqCst), 1, "must not retry");
+    }
+
+    #[tokio::test]
+    async fn lost_session_reconnects_and_reuses_assigned_subdomain() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let addr = fake_server_loop(move |n, mut rd, mut wr| {
+            let tx = tx.clone();
+            async move {
+                let open = accept_hello(&mut rd, &mut wr, 30).await;
+                let ClientMsg::OpenTunnel { subdomain, .. } = open else {
+                    panic!("expected open_tunnel");
+                };
+                tx.send((n, subdomain)).unwrap();
+                write_frame(&mut wr, &opened("abc.test.local", Protocol::Http, 1))
+                    .await
+                    .unwrap();
+                if n == 0 {
+                    return; // drop: session lost after the tunnel was up
+                }
+                tokio::time::sleep(Duration::from_secs(30)).await;
+            }
+        })
+        .await;
+        let stop = CancellationToken::new();
+        let cfg = client_cfg(addr, Protocol::Http, true);
+        let (cfg2, stop2) = (cfg.clone(), stop.clone());
+        let task = tokio::spawn(async move { supervise_with(&cfg2, &stop2).await });
+        assert_eq!(rx.recv().await.unwrap(), (0, None));
+        assert_eq!(rx.recv().await.unwrap(), (1, Some("abc".to_owned())));
+        stop.cancel();
+        task.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn lost_session_without_reconnect_returns_error() {
+        let addr = fake_server_loop(|_, mut rd, mut wr| async move {
+            accept_hello(&mut rd, &mut wr, 30).await;
+            write_frame(&mut wr, &opened("abc.test.local", Protocol::Http, 1))
+                .await
+                .unwrap();
+        })
+        .await;
+        let err = supervise_with(
+            &client_cfg(addr, Protocol::Http, false),
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap_err();
+        assert!(!err.is_fatal(), "{err:?}");
+    }
+
+    #[tokio::test]
+    async fn server_shutdown_ends_ok_without_reconnect_and_retries_with_it() {
+        let conns = Arc::new(AtomicUsize::new(0));
+        let c = Arc::clone(&conns);
+        let addr = fake_server_loop(move |_, mut rd, mut wr| {
+            let c = Arc::clone(&c);
+            async move {
+                accept_hello(&mut rd, &mut wr, 30).await;
+                write_frame(&mut wr, &opened("abc.test.local", Protocol::Http, 1))
+                    .await
+                    .unwrap();
+                write_frame(
+                    &mut wr,
+                    &ServerMsg::Shutdown {
+                        reason: "deploy".into(),
+                        retry_after_secs: 0,
+                    },
+                )
+                .await
+                .unwrap();
+                c.fetch_add(1, Ordering::SeqCst);
+                tokio::time::sleep(Duration::from_secs(5)).await;
+            }
+        })
+        .await;
+        supervise_with(
+            &client_cfg(addr, Protocol::Http, false),
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(conns.load(Ordering::SeqCst), 1);
+
+        let stop = CancellationToken::new();
+        let cfg = client_cfg(addr, Protocol::Http, true);
+        let (cfg2, stop2) = (cfg.clone(), stop.clone());
+        let task = tokio::spawn(async move { supervise_with(&cfg2, &stop2).await });
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while conns.load(Ordering::SeqCst) < 3 {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("client did not reconnect after shutdown notice");
+        stop.cancel();
+        task.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn taken_on_reconnect_keeps_retrying_until_cancelled() {
+        let conns = Arc::new(AtomicUsize::new(0));
+        let c = Arc::clone(&conns);
+        let addr = fake_server_loop(move |n, mut rd, mut wr| {
+            let c = Arc::clone(&c);
+            async move {
+                accept_hello(&mut rd, &mut wr, 30).await;
+                if n == 0 {
+                    write_frame(&mut wr, &opened("abc.test.local", Protocol::Http, 1))
+                        .await
+                        .unwrap();
+                } else {
+                    write_frame(
+                        &mut wr,
+                        &ServerMsg::Error {
+                            code: ErrorCode::SubdomainTaken,
+                            message: "mine".into(),
+                        },
+                    )
+                    .await
+                    .unwrap();
+                    c.fetch_add(1, Ordering::SeqCst);
+                    tokio::time::sleep(Duration::from_secs(5)).await;
+                }
+            }
+        })
+        .await;
+        let stop = CancellationToken::new();
+        let cfg = client_cfg(addr, Protocol::Http, true);
+        let (cfg2, stop2) = (cfg.clone(), stop.clone());
+        let task = tokio::spawn(async move { supervise_with(&cfg2, &stop2).await });
+        tokio::time::timeout(Duration::from_secs(15), async {
+            while conns.load(Ordering::SeqCst) < 2 {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("taken was not retried");
+        stop.cancel();
+        task.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn cancel_during_backoff_returns_ok() {
+        // Nothing listens: every attempt fails with Connect and the loop sleeps in backoff.
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        drop(l);
+        let stop = CancellationToken::new();
+        let trigger = stop.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            trigger.cancel();
+        });
+        supervise_with(&client_cfg(addr, Protocol::Tcp, true), &stop)
+            .await
+            .unwrap();
+    }
 }

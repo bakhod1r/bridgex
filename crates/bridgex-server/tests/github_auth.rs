@@ -378,3 +378,156 @@ async fn tunnel_opens_with_github_token_and_rejects_bad_one() {
     assert_eq!(err.0, ErrorCode::Unauthorized);
     stop.cancel();
 }
+
+#[tokio::test]
+async fn config_conversion_trims_lowercases_and_strips_trailing_slash() {
+    let mock = spawn_mock(standard_handler()).await;
+    let cfg = bridgex_server::config::GithubConfig {
+        enabled: true,
+        allowed_users: vec!["  ALICE ".into()],
+        allowed_orgs: vec!["Acme".into()],
+        allow_any_user: false,
+        cache_ttl_secs: 5,
+        negative_cache_secs: 1,
+        request_timeout_secs: 2,
+        api_base: format!("{}///", mock.base),
+    };
+    let o = GithubOptions::from(&cfg);
+    assert_eq!(o.api_base, mock.base);
+    assert_eq!(o.allowed_users, set(&["alice"]));
+    assert_eq!(o.allowed_orgs, set(&["acme"]));
+    assert_eq!(o.cache_ttl, Duration::from_secs(5));
+    assert_eq!(o.negative_ttl, Duration::from_secs(1));
+    assert_eq!(o.request_timeout, Duration::from_secs(2));
+    let auth = GithubAuth::from_config(&cfg).unwrap();
+    assert_eq!(
+        auth.verify("github:tok-alice").await.unwrap().as_str(),
+        "github:alice"
+    );
+}
+
+#[tokio::test]
+async fn full_cache_skips_insertion_until_entries_expire() {
+    let mock = spawn_mock(standard_handler()).await;
+    let mut o = opts(&mock.base);
+    o.allow_any_user = true;
+    o.max_cache_entries = 1;
+    o.cache_ttl = Duration::from_millis(150);
+    o.negative_ttl = Duration::from_millis(150);
+    let auth = GithubAuth::new(o).unwrap();
+
+    assert!(auth.verify("github:tok-alice").await.is_ok());
+    assert!(auth.verify("github:tok-alice").await.is_ok());
+    assert_eq!(mock.user_hits.load(Ordering::SeqCst), 1, "alice cached");
+
+    // The single slot is taken by a live entry: bob is verified but not cached.
+    assert!(auth.verify("github:tok-bob").await.is_ok());
+    assert!(auth.verify("github:tok-bob").await.is_ok());
+    assert_eq!(mock.user_hits.load(Ordering::SeqCst), 3, "bob not cached");
+
+    // After alice's entry expires the slot is reclaimed and bob gets cached.
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    assert!(auth.verify("github:tok-bob").await.is_ok());
+    assert!(auth.verify("github:tok-bob").await.is_ok());
+    assert_eq!(mock.user_hits.load(Ordering::SeqCst), 4, "bob cached now");
+}
+
+#[tokio::test]
+async fn zero_ttl_disables_caching() {
+    let mock = spawn_mock(standard_handler()).await;
+    let mut o = opts(&mock.base);
+    o.allow_any_user = true;
+    o.cache_ttl = Duration::ZERO;
+    o.negative_ttl = Duration::ZERO;
+    let auth = GithubAuth::new(o).unwrap();
+    for _ in 0..2 {
+        assert!(auth.verify("github:tok-alice").await.is_ok());
+        assert!(auth.verify("github:nope").await.is_err());
+    }
+    assert_eq!(mock.user_hits.load(Ordering::SeqCst), 4);
+}
+
+#[tokio::test]
+async fn invalid_login_from_github_is_a_backend_failure() {
+    for login in ["../etc", "", "a b", &"x".repeat(100)] {
+        let body = format!(r#"{{"login":"{login}"}}"#);
+        let mock = spawn_mock(Arc::new(move |_, _| Reply::json(200, &body))).await;
+        let mut o = opts(&mock.base);
+        o.allow_any_user = true;
+        let auth = GithubAuth::new(o).unwrap();
+        assert!(
+            matches!(auth.verify("github:tok").await, Err(AuthError::Backend(_))),
+            "login {login:?} must not be accepted"
+        );
+    }
+}
+
+#[tokio::test]
+async fn org_lookup_denied_or_failing_never_grants_access() {
+    // 403 on /user/orgs (token lacks read:org): denied, not an error.
+    let mock = spawn_mock(Arc::new(|path, _| {
+        if path.starts_with("/user/orgs") {
+            Reply::json(403, "{}")
+        } else {
+            Reply::json(200, r#"{"login":"alice"}"#)
+        }
+    }))
+    .await;
+    let mut o = opts(&mock.base);
+    o.allowed_orgs = set(&["acme"]);
+    let auth = GithubAuth::new(o).unwrap();
+    assert!(matches!(
+        auth.verify("github:tok").await,
+        Err(AuthError::InvalidToken)
+    ));
+
+    // 500 on /user/orgs: backend failure, and nothing is cached as a rejection.
+    let mock = spawn_mock(Arc::new(|path, _| {
+        if path.starts_with("/user/orgs") {
+            Reply::json(500, "{}")
+        } else {
+            Reply::json(200, r#"{"login":"alice"}"#)
+        }
+    }))
+    .await;
+    let mut o = opts(&mock.base);
+    o.allowed_orgs = set(&["acme"]);
+    let auth = GithubAuth::new(o).unwrap();
+    for _ in 0..2 {
+        assert!(matches!(
+            auth.verify("github:tok").await,
+            Err(AuthError::Backend(_))
+        ));
+    }
+    assert_eq!(mock.user_hits.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn oversized_response_body_is_refused() {
+    let big = format!(
+        r#"{{"login":"alice","pad":"{}"}}"#,
+        "a".repeat(2 * 1024 * 1024)
+    );
+    let mock = spawn_mock(Arc::new(move |_, _| Reply::json(200, &big))).await;
+    let mut o = opts(&mock.base);
+    o.allow_any_user = true;
+    let auth = GithubAuth::new(o).unwrap();
+    let err = auth.verify("github:tok").await.unwrap_err();
+    assert!(
+        matches!(&err, AuthError::Backend(m) if m.contains("too large")),
+        "{err:?}"
+    );
+}
+
+#[tokio::test]
+async fn unreachable_github_is_backend_failure_without_leaking_token() {
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", l.local_addr().unwrap());
+    drop(l);
+    let mut o = opts(&base);
+    o.allow_any_user = true;
+    let auth = GithubAuth::new(o).unwrap();
+    let err = auth.verify("github:supersecret").await.unwrap_err();
+    assert!(matches!(&err, AuthError::Backend(_)), "{err:?}");
+    assert!(!err.to_string().contains("supersecret"), "{err}");
+}

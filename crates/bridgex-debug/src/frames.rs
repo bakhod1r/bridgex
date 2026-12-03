@@ -186,4 +186,96 @@ mod tests {
         let opts = options(format!("localhost:{}", addr.port()), Some(ca));
         assert!(run(opts, |_| {}).await.is_err());
     }
+
+    fn plain(addr: std::net::SocketAddr, token: Option<&str>) -> Options {
+        Options {
+            addr: addr.to_string(),
+            token: token.map(Into::into),
+            subdomain: Some("abc".into()),
+            duration: Duration::from_secs(5),
+            ca_cert: None,
+            insecure_plaintext: true,
+        }
+    }
+
+    #[tokio::test]
+    async fn token_opens_tunnel_without_echoing_it_and_pings_are_answered() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (sock, _) = listener.accept().await.unwrap();
+            let (rd, mut wr) = tokio::io::split(sock);
+            let mut rd = FrameReader::new(rd);
+            let hello: ClientMsg = rd.read().await.unwrap();
+            let open: ClientMsg = rd.read().await.unwrap();
+            write_frame(&mut wr, &ServerMsg::Ping { nonce: 77 })
+                .await
+                .unwrap();
+            let pong: ClientMsg = rd.read().await.unwrap();
+            (hello, open, pong)
+        });
+        let mut lines = Vec::new();
+        run(plain(addr, Some("s3cret-token")), |l| {
+            lines.push(l.to_owned())
+        })
+        .await
+        .unwrap();
+        let (hello, open, pong) = server.await.unwrap();
+        assert!(matches!(hello, ClientMsg::Hello { .. }));
+        assert!(
+            matches!(&open, ClientMsg::OpenTunnel { token, subdomain: Some(s), .. } if token == "s3cret-token" && s == "abc"),
+            "{open:?}"
+        );
+        assert!(matches!(pong, ClientMsg::Pong { nonce: 77 }));
+        let all = lines.join("\n");
+        assert!(!all.contains("s3cret-token"), "token leaked: {all}");
+        assert!(all.contains("open_tunnel"), "{all}");
+        assert!(all.contains("\"ping\""), "{all}");
+        assert!(all.contains("(server closed the connection)"), "{all}");
+    }
+
+    #[tokio::test]
+    async fn garbage_frame_is_a_read_error() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 256];
+            let _ = tokio::io::AsyncReadExt::read(&mut sock, &mut buf).await;
+            let _ =
+                tokio::io::AsyncWriteExt::write_all(&mut sock, b"\xff\xff\xff\xff garbage").await;
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        });
+        let mut o = plain(addr, None);
+        o.subdomain = None;
+        let err = run(o, |_| {}).await.unwrap_err();
+        assert!(format!("{err:#}").contains("reading frame"), "{err:#}");
+    }
+
+    #[tokio::test]
+    async fn refused_connection_names_the_address() {
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        drop(l);
+        let mut o = plain(addr, None);
+        o.subdomain = None;
+        let err = run(o, |_| {}).await.unwrap_err();
+        assert!(format!("{err:#}").contains(&addr.to_string()), "{err:#}");
+    }
+
+    #[tokio::test]
+    async fn stops_after_duration_when_server_stays_silent() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (_s, _) = listener.accept().await.unwrap();
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        });
+        let mut o = plain(addr, None);
+        o.subdomain = None;
+        o.duration = Duration::from_millis(200);
+        let started = std::time::Instant::now();
+        run(o, |_| {}).await.unwrap();
+        assert!(started.elapsed() < Duration::from_secs(4));
+    }
 }

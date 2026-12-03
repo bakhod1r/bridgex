@@ -21,6 +21,8 @@ pub mod error;
 mod forward;
 mod reconnect;
 mod session;
+#[cfg(test)]
+mod testutil;
 mod transport;
 
 use std::path::PathBuf;

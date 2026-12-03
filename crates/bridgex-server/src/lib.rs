@@ -14,6 +14,7 @@ mod public_tcp;
 pub mod ratelimit;
 pub mod registry;
 mod splice;
+pub mod store;
 pub mod tls;
 pub mod tunnel;
 
@@ -73,6 +74,9 @@ pub(crate) struct Shared {
     pub control_limiter: RateLimiter,
     /// Swaps the TLS certificate in place; `None` without `tls_cert`.
     pub tls_reloader: Option<tls::CertReloader>,
+    /// Console event queue; `None` without `[state]` (wired in A2).
+    #[allow(dead_code)]
+    pub events: Option<store::writer::EventSink>,
 }
 
 /// A started server with its bound addresses.
@@ -173,6 +177,7 @@ pub async fn start(
         metrics: Arc::new(Metrics::new()),
         control_limiter: RateLimiter::new(control_per_min),
         tls_reloader,
+        events: None,
     });
     if let (Some(reloader), secs @ 1..) = (&sh.tls_reloader, sh.cfg.tls_reload_secs) {
         let (reloader, stop) = (reloader.clone(), sh.shutdown.clone());

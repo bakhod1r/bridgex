@@ -243,3 +243,397 @@ async fn open(cfg: &ClientConfig, state: &State) -> Result<Opened, ClientError> 
         _ => Err(ClientError::Unexpected("tunnel_opened")),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use bridgex_proto::ErrorCode;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    use super::*;
+    use crate::testutil::*;
+
+    async fn run_once(
+        cfg: &ClientConfig,
+        state: &mut State,
+        stop: &CancellationToken,
+    ) -> Result<SessionEnd, ClientError> {
+        let (tx, _rx) = watch::channel(None);
+        timeout(Duration::from_secs(15), run(cfg, state, stop, &tx))
+            .await
+            .expect("session hung")
+    }
+
+    #[tokio::test]
+    async fn answers_ping_then_follows_server_shutdown() {
+        let (addr, srv) = fake_server(|mut rd, mut wr| async move {
+            accept_hello(&mut rd, &mut wr, 30).await;
+            write_frame(&mut wr, &opened("a.test", Protocol::Http, 1))
+                .await
+                .unwrap();
+            write_frame(&mut wr, &ServerMsg::Ping { nonce: 42 })
+                .await
+                .unwrap();
+            let pong = rd.read::<ClientMsg>().await.unwrap();
+            write_frame(
+                &mut wr,
+                &ServerMsg::Shutdown {
+                    reason: "deploy".into(),
+                    retry_after_secs: 7,
+                },
+            )
+            .await
+            .unwrap();
+            pong
+        })
+        .await;
+        let mut state = State::default();
+        let end = run_once(
+            &client_cfg(addr, Protocol::Http, true),
+            &mut state,
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            end,
+            SessionEnd::Shutdown {
+                retry_after: Duration::from_secs(7)
+            }
+        );
+        assert!(matches!(srv.await.unwrap(), ClientMsg::Pong { nonce: 42 }));
+        assert!(state.ever_opened);
+    }
+
+    #[tokio::test]
+    async fn mid_session_error_frame_is_rejected_error() {
+        let (addr, _srv) = fake_server(|mut rd, mut wr| async move {
+            accept_hello(&mut rd, &mut wr, 30).await;
+            write_frame(&mut wr, &opened("a.test", Protocol::Http, 1))
+                .await
+                .unwrap();
+            write_frame(
+                &mut wr,
+                &ServerMsg::Error {
+                    code: ErrorCode::Internal,
+                    message: "boom".into(),
+                },
+            )
+            .await
+            .unwrap();
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        })
+        .await;
+        let err = run_once(
+            &client_cfg(addr, Protocol::Http, true),
+            &mut State::default(),
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(&err, ClientError::Rejected { code: ErrorCode::Internal, message } if message == "boom"),
+            "{err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn silent_server_trips_heartbeat_timeout() {
+        let (addr, _srv) = fake_server(|mut rd, mut wr| async move {
+            accept_hello(&mut rd, &mut wr, 1).await;
+            write_frame(&mut wr, &opened("a.test", Protocol::Http, 1))
+                .await
+                .unwrap();
+            tokio::time::sleep(Duration::from_secs(8)).await;
+        })
+        .await;
+        let err = run_once(
+            &client_cfg(addr, Protocol::Http, true),
+            &mut State::default(),
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(err, ClientError::HeartbeatTimeout(d) if d == Duration::from_secs(3)),
+            "{err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn welcome_with_other_version_is_fatal_mismatch() {
+        let (addr, _srv) = fake_server(|mut rd, mut wr| async move {
+            rd.read::<ClientMsg>().await.unwrap();
+            write_frame(&mut wr, &welcome(PROTOCOL_VERSION + 1, 5))
+                .await
+                .unwrap();
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        })
+        .await;
+        let err = run_once(
+            &client_cfg(addr, Protocol::Http, true),
+            &mut State::default(),
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(err, ClientError::VersionMismatch { server, client }
+                if server == PROTOCOL_VERSION + 1 && client == PROTOCOL_VERSION),
+            "{err:?}"
+        );
+        assert!(err.is_fatal());
+    }
+
+    #[tokio::test]
+    async fn wrong_first_frame_is_unexpected_welcome() {
+        let (addr, _srv) = fake_server(|mut rd, mut wr| async move {
+            rd.read::<ClientMsg>().await.unwrap();
+            write_frame(&mut wr, &ServerMsg::Pong { nonce: 1 })
+                .await
+                .unwrap();
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        })
+        .await;
+        let err = run_once(
+            &client_cfg(addr, Protocol::Http, true),
+            &mut State::default(),
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, ClientError::Unexpected("welcome")), "{err:?}");
+    }
+
+    #[tokio::test]
+    async fn wrong_second_frame_is_unexpected_tunnel_opened() {
+        let (addr, _srv) = fake_server(|mut rd, mut wr| async move {
+            accept_hello(&mut rd, &mut wr, 5).await;
+            write_frame(&mut wr, &ServerMsg::Ping { nonce: 1 })
+                .await
+                .unwrap();
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        })
+        .await;
+        let mut state = State::default();
+        let err = run_once(
+            &client_cfg(addr, Protocol::Http, true),
+            &mut state,
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(err, ClientError::Unexpected("tunnel_opened")),
+            "{err:?}"
+        );
+        assert!(!state.ever_opened);
+    }
+
+    #[tokio::test]
+    async fn error_during_handshake_is_rejection() {
+        let (addr, _srv) = fake_server(|mut rd, mut wr| async move {
+            accept_hello(&mut rd, &mut wr, 5).await;
+            write_frame(
+                &mut wr,
+                &ServerMsg::Error {
+                    code: ErrorCode::SubdomainTaken,
+                    message: "taken".into(),
+                },
+            )
+            .await
+            .unwrap();
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        })
+        .await;
+        let err = run_once(
+            &client_cfg(addr, Protocol::Http, true),
+            &mut State::default(),
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                ClientError::Rejected {
+                    code: ErrorCode::SubdomainTaken,
+                    ..
+                }
+            ),
+            "{err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn silent_server_during_handshake_times_out_closed_server_errors() {
+        // Server hangs up straight after Hello: the welcome read fails with a protocol error.
+        let (addr, _srv) = fake_server(|mut rd, wr| async move {
+            rd.read::<ClientMsg>().await.unwrap();
+            drop(wr);
+        })
+        .await;
+        let err = run_once(
+            &client_cfg(addr, Protocol::Http, true),
+            &mut State::default(),
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, ClientError::Proto(_)), "{err:?}");
+        assert!(!err.is_fatal());
+    }
+
+    #[tokio::test]
+    async fn local_cancel_sends_close_and_ends_cancelled() {
+        let stop = CancellationToken::new();
+        let (addr, srv) = fake_server(|mut rd, mut wr| async move {
+            accept_hello(&mut rd, &mut wr, 30).await;
+            write_frame(&mut wr, &opened("a.test", Protocol::Http, 1))
+                .await
+                .unwrap();
+            rd.read::<ClientMsg>().await.unwrap()
+        })
+        .await;
+        let trigger = stop.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            trigger.cancel();
+        });
+        let end = run_once(
+            &client_cfg(addr, Protocol::Http, true),
+            &mut State::default(),
+            &stop,
+        )
+        .await
+        .unwrap();
+        assert_eq!(end, SessionEnd::Cancelled);
+        assert!(matches!(srv.await.unwrap(), ClientMsg::Close));
+    }
+
+    #[tokio::test]
+    async fn cancelled_before_connect_never_dials() {
+        let stop = CancellationToken::new();
+        stop.cancel();
+        // Nothing listens here; a dial attempt would fail with Connect instead.
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        drop(l);
+        let end = run_once(
+            &client_cfg(addr, Protocol::Http, true),
+            &mut State::default(),
+            &stop,
+        )
+        .await
+        .unwrap();
+        assert_eq!(end, SessionEnd::Cancelled);
+    }
+
+    #[tokio::test]
+    async fn http_subdomain_is_pinned_for_reconnect_but_tcp_is_not() {
+        for (protocol, expect) in [(Protocol::Http, Some("abc")), (Protocol::Tcp, None)] {
+            let (addr, _srv) = fake_server(move |mut rd, mut wr| async move {
+                accept_hello(&mut rd, &mut wr, 30).await;
+                write_frame(&mut wr, &opened("abc.test.local", protocol, 1))
+                    .await
+                    .unwrap();
+                write_frame(
+                    &mut wr,
+                    &ServerMsg::Shutdown {
+                        reason: "x".into(),
+                        retry_after_secs: 0,
+                    },
+                )
+                .await
+                .unwrap();
+            })
+            .await;
+            let mut state = State::default();
+            let cfg = client_cfg(addr, protocol, true);
+            run_once(&cfg, &mut state, &CancellationToken::new())
+                .await
+                .unwrap();
+            assert_eq!(state.pinned_subdomain.as_deref(), expect, "{protocol:?}");
+        }
+        // A pinned name is requested on the next open; an explicit one is never overridden.
+        let (addr, srv) = fake_server(|mut rd, mut wr| async move {
+            let open = accept_hello(&mut rd, &mut wr, 30).await;
+            write_frame(
+                &mut wr,
+                &ServerMsg::Error {
+                    code: ErrorCode::Internal,
+                    message: String::new(),
+                },
+            )
+            .await
+            .unwrap();
+            open
+        })
+        .await;
+        let mut state = State {
+            pinned_subdomain: Some("abc".into()),
+            ever_opened: true,
+        };
+        let _ = run_once(
+            &client_cfg(addr, Protocol::Http, true),
+            &mut state,
+            &CancellationToken::new(),
+        )
+        .await;
+        assert!(
+            matches!(srv.await.unwrap(), ClientMsg::OpenTunnel { subdomain: Some(s), token, .. } if s == "abc" && token == "tok")
+        );
+    }
+
+    #[tokio::test]
+    async fn connection_received_pairs_on_data_port_and_gets_502_when_local_is_down() {
+        let data = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let data_port = data.local_addr().unwrap().port();
+        let stop = CancellationToken::new();
+        let (addr, _srv) = fake_server(move |mut rd, mut wr| async move {
+            accept_hello(&mut rd, &mut wr, 30).await;
+            write_frame(&mut wr, &opened("a.test", Protocol::Http, data_port))
+                .await
+                .unwrap();
+            write_frame(
+                &mut wr,
+                &ServerMsg::ConnectionReceived {
+                    conn_id: 9,
+                    client_ip: "127.0.0.1".parse().unwrap(),
+                    client_port: 1,
+                },
+            )
+            .await
+            .unwrap();
+            tokio::time::sleep(Duration::from_secs(3)).await;
+        })
+        .await;
+        let mut cfg = client_cfg(addr, Protocol::Http, true);
+        // Port 1 on loopback refuses connections.
+        cfg.spec.local_port = 1;
+        let trigger = stop.clone();
+        let session =
+            tokio::spawn(async move { run_once(&cfg, &mut State::default(), &trigger).await });
+        let (sock, _) = timeout(Duration::from_secs(5), data.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        let (rd, mut wr) = tokio::io::split(sock);
+        let mut rd = FrameReader::new(rd);
+        let pair = rd.read::<bridgex_proto::Pair>().await.unwrap();
+        assert_eq!((pair.conn_id, pair.tunnel_id.as_str()), (9, "tid"));
+        let mut resp = String::new();
+        let (mut inner, buffered) = rd.into_parts();
+        // Bytes the frame reader had already pulled in belong to the response.
+        resp.push_str(&String::from_utf8_lossy(&buffered));
+        wr.shutdown().await.ok();
+        timeout(Duration::from_secs(5), inner.read_to_string(&mut resp))
+            .await
+            .unwrap()
+            .ok();
+        assert!(resp.starts_with("HTTP/1.1 502"), "{resp}");
+        assert!(resp.contains("local service is not reachable"));
+        stop.cancel();
+        assert_eq!(session.await.unwrap().unwrap(), SessionEnd::Cancelled);
+    }
+}

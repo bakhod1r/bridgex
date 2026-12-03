@@ -47,11 +47,11 @@ Scores: Value / Effort / Risk on H-M-L. Rank = order of milestones below.
 | Per-tunnel IP allow-list | M | L | L | **v0.2** | Same code path as basic auth; also works for TCP tunnels (peer IP check). |
 | OAuth-gated tunnels (visitor logs in with GitHub) | M | H | H | **Not doing (0.x)** | Server becomes an OAuth web client (client secret, callback host, signed cookies per subdomain, CSRF). Basic auth + allow-list cover most cases. Revisit after admin API. |
 | Reserved subdomains (stateless, in `tokens.toml`) | H | L | L | **v0.2** | Fixes W12 with no new state: `subdomains = ["myapp"]` per user, reloaded on SIGHUP. |
-| Reserved subdomains + usage in SQLite | M | M | M | **Rejected for now** | Adds a writable volume, migrations, backups, and a DB in the hot path. Usage is better served by Prometheus counters. Revisit only if self-service sign-up appears. |
+| Reserved subdomains + usage in SQLite | M | M | M | **Superseded by ADMIN_PLAN.md (A1/A5)** | Reversed 2026-12-02: SQLite holds users, reservations, usage rollups and the audit log for the admin console. Hot path never awaits the DB (bounded event queue); `tokens.toml` stays as fallback. |
 | Per-user usage metrics (bytes, conns) | M | L | L | **v0.2** | Label by user id in Prometheus (cardinality = number of users in tokens file; GitHub users capped). |
 | Structured audit log | M | L | L | **v0.2** | JSON lines for tunnel open/close, auth fail, rejects, admin actions. Needed for abuse handling. |
 | Per-user bandwidth limit (rate) | M | M | L | **v0.4** | Token bucket in `splice::Metered`. Do after the data path is reworked (G-4.1/4.2) to avoid doing it twice. |
-| Per-user byte quotas (monthly) | L | M | M | **Not doing** | Needs persistence (rejected above). Rate limits + metrics are enough for a self-hosted server. |
+| Per-user byte quotas (monthly) | L | M | M | **Soft quota via ADMIN_PLAN.md (A5/A7)** | Persistence now exists (SQLite). `bytes_per_day` is a soft per-user quota enforced by the rules engine from rollups, not a hard monthly meter. |
 | `bridgex start` (many tunnels from one config) | H | M | L | **v0.3** | Common need (web + api + db). Client already supports concurrent sessions; one control conn per tunnel is fine. |
 | `bridgex service install` (launchd/systemd) | M | M | L | **v0.3** | Pairs with `bridgex start`; generate unit/plist, no root on macOS (LaunchAgent). |
 | Shell completions | M | L | L | **v0.3** | `clap_complete`, one subcommand. Add to Homebrew formula. |
@@ -69,9 +69,9 @@ Scores: Value / Effort / Risk on H-M-L. Rank = order of milestones below.
 | UDP tunnels | L | H | M | **Not doing** | Needs datagram framing + mux; niche (game servers, DNS). |
 | Built-in ACME / wildcard renewal | M | H | M | **Not doing** | nginx terminates public TLS; certbot + DNS hook already renew the wildcard. Hot reload (G-1.2) closes the remaining gap. |
 | Custom-domain CNAME verification | L | M | M | **v0.5** | Useful only if the operator also provisions certs for those domains in nginx; for a single-operator server `allow_unverified_cname` + allow-listed users is enough. Do TXT-ownership check, not just CNAME. |
-| Admin API (list/kick tunnels, ban user) | M | M | M | **v0.4** | Needed for abuse response without restarts. Bearer token, loopback by default. |
-| Admin web dashboard | L | M | L | **Not doing** | Grafana over `/metrics` + admin API via curl covers it. |
-| Google login provider | L | M | M | **Not doing** | Device flow needs a Google client secret shipped in the client; GitHub covers the developer audience. A generic OIDC provider is the right shape if ever needed. |
+| Admin API (list/kick tunnels, ban user) | M | M | M | **v0.4, folded into ADMIN_PLAN.md (A6)** | Web API under `/admin/api` plus a loopback-only bearer API on `admin_addr` for `tokens.toml` entries with `admin = true`. |
+| Admin web dashboard | L | M | L | **Superseded by ADMIN_PLAN.md (A2-A9)** | Reversed 2026-12-02: embedded console on the apex host, GitHub OAuth login for `admin_users`, approval queue, live tunnels/kick, statistics, audit log. |
+| Google login provider | L | M | M | **Later, via the `Authenticator` trait** | Reversed: a Google (browser extension) login slots in as another identity provider after the console ships (ADMIN_PLAN.md sections 6 and 16). Not part of A0-A11. |
 | Fuzzing | M | L | L | **v0.3** | `parse_head`, `inject_forwarded`, `FrameReader`, subdomain/cname validators are parsers of untrusted input. |
 | Benchmarks + load test | M | M | L | **v0.3** | Builds missing `bridgex-debug bench` (W9); gives the baseline for v0.4. |
 | mTLS option for clients | L | M | M | **Not doing** | Tokens over TLS already authenticate; cert lifecycle for users is worse UX than tokens. |
@@ -168,6 +168,7 @@ Acceptance:
 - Snapshot test for `open_tunnel` with `access`.
 
 **G-2.2 Reserved subdomains + abuse controls (W12)**
+_Absorbed by ADMIN_PLAN.md (A5: reserved names, blocks, quotas; A7: rules engine). Stateless `tokens.toml` reservations below remain the no-DB fallback._
 Tasks:
 - `tokens.toml`: `[[user]] subdomains = ["myapp", "myapi"]`. GitHub users: `[github]
   reserved = { "octocat" = ["octo"] }`. Reloaded on SIGHUP.
@@ -188,6 +189,7 @@ Acceptance:
 - Interstitial: first request → warning page; request with cookie → proxied.
 
 **G-2.3 Audit log + per-user metrics**
+_Audit log and per-user usage absorbed by ADMIN_PLAN.md (A1 audit hash chain, A3/A7 usage rollups)._
 Tasks:
 - `audit_log = "/var/log/bridgex/audit.jsonl"` (or `"-"` for stdout via `tracing` target
   `audit`). Events: `tunnel_open`, `tunnel_close` (duration, bytes in/out, conns),
@@ -359,6 +361,7 @@ Acceptance:
   share the limit; another user is unaffected.
 
 **G-4.5 Admin API**
+_Absorbed by ADMIN_PLAN.md (A6): `/admin/api` plus loopback bearer API for `tokens.toml` `admin = true`._
 Tasks:
 - On `admin_addr`, behind `admin_token_sha256` (bearer): `GET /api/tunnels` (id, user, host,
   protocol, opened_at, bytes, conns, client ip), `DELETE /api/tunnels/{id}` (close),
@@ -397,14 +400,14 @@ Acceptance:
 | Item | Reason |
 |---|---|
 | OAuth-gated tunnels (visitor login) | Turns the server into an OAuth web app (secret, callback domain, cookies, CSRF). Basic auth + IP allow-list cover the need. Reconsider after v0.4 admin API exists. |
-| SQLite / any database | Writable state, migrations, backups. Reservations live in `tokens.toml`; usage lives in Prometheus + audit log. |
-| Monthly byte quotas | Needs persistence; rate limits are enough for a self-hosted server. |
+| ~~SQLite / any database~~ | Reversed by ADMIN_PLAN.md: SQLite is used for the admin console state only; tunnel hot path never waits on it. |
+| Hard monthly byte quotas | Soft daily quota via the rules engine exists in ADMIN_PLAN.md; a hard monthly meter is still not planned. |
 | UDP tunnels | Datagram framing + mux + firewall work for a niche use. |
 | QUIC transport | UDP blocked on many networks; nginx edge is TCP; large dependency surface. |
 | Built-in ACME | nginx terminates public TLS and certbot + DNS hook renew the wildcard; hot reload (G-1.2) is the missing piece. |
 | Self-update | Package managers already update; self-replacement needs signing and fights brew. `version --check` instead. |
-| Admin web dashboard | Grafana on `/metrics` + admin API is enough. |
-| Google / other login providers | GitHub covers the audience; Google device flow ships a client secret. A generic OIDC provider is the shape if ever needed. |
+| ~~Admin web dashboard~~ | Reversed by ADMIN_PLAN.md: built as the embedded admin console. |
+| ~~Google / other login providers~~ | Reversed: Google is planned later through the same `Authenticator` trait (ADMIN_PLAN.md). Other providers stay out. |
 | mTLS client certs | Worse UX than tokens; tokens over TLS already authenticate. |
 | Pairing HMAC | 64-bit single-use id over TLS within 10 s is not forgeable in practice; the real data-port risk (unpaired socket flood) is fixed by caps in G-1.2/G-4.1. |
 | Inspector HTTP/2 | Local apps and nginx upstream speak HTTP/1.1. |
@@ -419,6 +422,7 @@ Acceptance:
 3. G-3.4 (baseline numbers first) → G-3.1 → G-3.2 → G-3.3 → G-3.5 → G-3.6 → tag `v0.3.0`
 4. G-4.1 → G-4.2 → G-4.3 → G-4.4 → G-4.5 → tag `v0.4.0`
 5. v0.5 groups only on demand.
+6. Admin console: ADMIN_PLAN.md phases A0 → A1 → A2 → A3/A4 → A5 → A6 → A7 → A8 → A9 → A10, then A11 (user self-service). Runs in parallel with the groups above; A0 is config and docs only.
 
 Every group: update README config table and `docs/` for new keys/flags in the same run;
 deploy via existing `deploy/bridgex-deploy` after each tagged release (**manual**).

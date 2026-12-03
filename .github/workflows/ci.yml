@@ -30,6 +30,28 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - run: cargo test --workspace
+  coverage:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: llvm-tools-preview
+      - uses: Swatinem/rust-cache@v2
+      - uses: taiki-e/install-action@cargo-llvm-cov
+      # Local line coverage is ~97%; the threshold leaves room for Linux/macOS differences
+      # (e.g. socket-buffer dependent paths) without letting real regressions through.
+      - run: >
+          cargo llvm-cov --workspace
+          --ignore-filename-regex 'tests/'
+          --lcov --output-path lcov.info
+          --fail-under-lines 95
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: lcov
+          path: lcov.info
+          if-no-files-found: ignore
   supply-chain:
     runs-on: ubuntu-latest
     permissions:

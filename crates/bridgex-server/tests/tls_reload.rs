@@ -180,3 +180,29 @@ async fn mtime_poll_picks_up_replaced_files() {
         sleep(Duration::from_millis(100)).await;
     }
 }
+
+#[tokio::test]
+async fn poll_with_corrupt_files_keeps_old_cert_and_recovers_on_next_good_pair() {
+    let f = fixture(|c| c.tls_reload_secs = 1).await;
+    sleep(Duration::from_millis(1200)).await;
+    // A half-written pair: garbage certificate. The watcher notices, fails, keeps A.
+    std::fs::write(
+        &f.live.cert_path,
+        "-----BEGIN CERTIFICATE-----\n!!!\n-----END CERTIFICATE-----\n",
+    )
+    .unwrap();
+    sleep(Duration::from_millis(2500)).await;
+    assert_eq!(served(f.srv.control, &[&f.a, &f.b]).await, der(&f.a));
+    assert_eq!(f.srv.server.active_tunnels(), 0);
+
+    // A good replacement afterwards is picked up (the failure did not wedge the watcher).
+    install(&f.b, &f.live);
+    let start = Instant::now();
+    loop {
+        if served(f.srv.control, &[&f.a, &f.b]).await == der(&f.b) {
+            break;
+        }
+        assert!(start.elapsed() < Duration::from_secs(8), "never recovered");
+        sleep(Duration::from_millis(100)).await;
+    }
+}

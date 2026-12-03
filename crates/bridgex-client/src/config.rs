@@ -135,4 +135,54 @@ mod tests {
             Err(ConfigError::Parse { .. })
         ));
     }
+
+    #[test]
+    fn default_path_lives_under_bridgex_config_dir() {
+        let p = default_path().unwrap();
+        assert!(p.ends_with("bridgex/config.toml"), "{p:?}");
+    }
+
+    #[test]
+    fn unreadable_path_is_read_error_with_path() {
+        let dir = tempfile::tempdir().unwrap();
+        // A directory exists but cannot be read as a file.
+        let err = ConfigFile::load(dir.path()).unwrap_err();
+        assert!(matches!(&err, ConfigError::Read { .. }), "{err:?}");
+        assert!(err.to_string().contains(&dir.path().display().to_string()));
+    }
+
+    #[test]
+    fn save_reports_unwritable_locations() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("plain");
+        fs::write(&file, "x").unwrap();
+        // Parent "directory" is a regular file: create_dir_all fails.
+        let err = ConfigFile::default()
+            .save(&file.join("sub/config.toml"))
+            .unwrap_err();
+        assert!(matches!(err, ConfigError::Write { .. }), "{err:?}");
+        // Target is a directory: opening for write fails.
+        let err = ConfigFile::default().save(dir.path()).unwrap_err();
+        assert!(matches!(&err, ConfigError::Write { .. }), "{err:?}");
+        assert!(
+            fs::read_to_string(&file).unwrap() == "x",
+            "existing files untouched"
+        );
+    }
+
+    #[test]
+    fn insecure_plaintext_round_trips_and_unknown_none_is_omitted() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("c.toml");
+        let cfg = ConfigFile {
+            server: None,
+            token: None,
+            insecure_plaintext: Some(true),
+        };
+        cfg.save(&path).unwrap();
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(text.contains("insecure_plaintext = true"), "{text}");
+        assert!(!text.contains("token"), "{text}");
+        assert_eq!(ConfigFile::load(&path).unwrap(), cfg);
+    }
 }

@@ -145,3 +145,88 @@ async fn garbage_response_is_malformed() {
         Err(DeviceFlowError::Malformed)
     ));
 }
+
+/// Answers every request with the given raw HTTP response.
+async fn raw(response: Vec<u8>) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                return;
+            };
+            let response = response.clone();
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let _ = sock.read(&mut buf).await;
+                let _ = sock.write_all(&response).await;
+                let _ = sock.shutdown().await;
+            });
+        }
+    });
+    base
+}
+
+#[tokio::test]
+async fn non_json_error_status_is_reported_as_status() {
+    let base = raw(
+        b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 4\r\nConnection: close\r\n\r\nnope"
+            .to_vec(),
+    )
+    .await;
+    assert!(matches!(
+        login(&cfg(&base), |_| {}).await,
+        Err(DeviceFlowError::Status(503))
+    ));
+}
+
+#[tokio::test]
+async fn oversized_response_is_rejected_as_malformed() {
+    let body = vec![b'a'; 70 * 1024];
+    let mut resp = format!(
+        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    )
+    .into_bytes();
+    resp.extend_from_slice(&body);
+    let base = raw(resp).await;
+    assert!(matches!(
+        login(&cfg(&base), |_| {}).await,
+        Err(DeviceFlowError::Malformed)
+    ));
+}
+
+#[tokio::test]
+async fn unreachable_github_is_an_http_error_that_hides_the_url() {
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", l.local_addr().unwrap());
+    drop(l);
+    let err = login(&cfg(&base), |_| {}).await.unwrap_err();
+    assert!(matches!(err, DeviceFlowError::Http(_)), "{err:?}");
+    assert!(!err.to_string().contains(&base), "{err}");
+}
+
+#[tokio::test]
+async fn slow_down_honours_server_interval_and_empty_token_keeps_polling() {
+    let (base, bodies) = mock(
+        CODE,
+        vec![
+            r#"{"error":"slow_down","interval":0}"#,
+            r#"{"access_token":"","error":"authorization_pending"}"#,
+            r#"{"access_token":"gho_z"}"#,
+        ],
+    )
+    .await;
+    let tok = login(&cfg(&base), |_| {}).await.unwrap();
+    assert_eq!(tok.expose(), "github:gho_z");
+    assert_eq!(bodies.lock().unwrap().len(), 4);
+}
+
+#[tokio::test]
+async fn poll_without_token_or_error_is_malformed() {
+    let (base, _) = mock(CODE, vec!["{}"]).await;
+    assert!(matches!(
+        login(&cfg(&base), |_| {}).await,
+        Err(DeviceFlowError::Malformed)
+    ));
+}

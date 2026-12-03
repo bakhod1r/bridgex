@@ -48,12 +48,16 @@ struct File {
 struct Entry {
     id: String,
     token_sha256: String,
+    /// May use the loopback admin API (consumed from phase A6 on). Old binaries reject this key.
+    #[serde(default)]
+    admin: bool,
 }
 
 /// `[[user]] id = "alice" token_sha256 = "<hex>"` file backed authenticator (immutable set).
 #[derive(Debug)]
 pub struct TokenFileAuth {
     users: Vec<(UserId, [u8; 32])>,
+    admins: Vec<UserId>,
 }
 
 impl TokenFileAuth {
@@ -61,6 +65,7 @@ impl TokenFileAuth {
         let file: File = toml::from_str(text)?;
         let mut ids = HashSet::new();
         let mut users: Vec<(UserId, [u8; 32])> = Vec::with_capacity(file.user.len());
+        let mut admins = Vec::new();
         for e in file.user {
             let id = e.id.trim();
             if id.is_empty() {
@@ -83,9 +88,12 @@ impl TokenFileAuth {
                     second: id.to_owned(),
                 });
             }
+            if e.admin {
+                admins.push(UserId::from(id));
+            }
             users.push((UserId::from(id), hash));
         }
-        Ok(Self { users })
+        Ok(Self { users, admins })
     }
 
     /// Read a token file. Rejects oversized files and (on unix) files that group/others can
@@ -123,6 +131,11 @@ impl TokenFileAuth {
             });
         }
         Self::from_toml_str(&text)
+    }
+
+    /// Users flagged `admin = true` in the file.
+    pub fn admin_ids(&self) -> &[UserId] {
+        &self.admins
     }
 
     pub fn len(&self) -> usize {
@@ -367,5 +380,110 @@ mod tests {
         }
         stop.cancel();
         task.await.unwrap();
+    }
+
+    #[test]
+    fn empty_file_has_no_users() {
+        let a = TokenFileAuth::from_toml_str("").unwrap();
+        assert!(a.admin_ids().is_empty());
+        assert!(a.is_empty());
+        assert_eq!(a.len(), 0);
+        assert!(!auth().is_empty());
+    }
+
+    /// A file whose reported size is small but whose content is huge (here a FIFO) must still
+    /// be refused after reading.
+    #[cfg(unix)]
+    #[test]
+    fn content_larger_than_reported_size_is_rejected() {
+        use std::io::Write;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("fifo.toml");
+        let ok = std::process::Command::new("mkfifo")
+            .arg(&path)
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if !ok {
+            return; // no mkfifo on this host
+        }
+        let wpath = path.clone();
+        let writer = std::thread::spawn(move || {
+            if let Ok(mut f) = std::fs::OpenOptions::new().write(true).open(wpath) {
+                let chunk = vec![b'#'; 64 * 1024];
+                // The reader stops after MAX_FILE_BYTES + 1, so a broken pipe ends this.
+                for _ in 0..(MAX_FILE_BYTES as usize / chunk.len() + 4) {
+                    if f.write_all(&chunk).is_err() {
+                        break;
+                    }
+                }
+            }
+        });
+        let res = TokenFileAuth::from_file(&path);
+        assert!(
+            matches!(res, Err(TokenFileError::TooLarge { .. })),
+            "{res:?}"
+        );
+        writer.join().unwrap();
+    }
+
+    #[test]
+    fn missing_file_is_read_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let err = TokenFileAuth::from_file(&dir.path().join("nope")).unwrap_err();
+        assert!(matches!(err, TokenFileError::Read { .. }), "{err:?}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn sighup_with_broken_file_keeps_old_tokens_then_recovers() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("tokens.toml");
+        std::fs::write(&path, entry("alice", "one")).unwrap();
+        let a = ReloadableTokenAuth::load(&path).unwrap();
+        let stop = CancellationToken::new();
+        let task = a.spawn_sighup_reload(stop.clone()).unwrap();
+        let hup = || {
+            let status = std::process::Command::new("kill")
+                .args(["-HUP", &std::process::id().to_string()])
+                .status()
+                .unwrap();
+            assert!(status.success());
+        };
+
+        std::fs::write(&path, "broken [[").unwrap();
+        hup();
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        assert_eq!(a.verify("one").await.unwrap().as_str(), "alice");
+
+        std::fs::write(&path, entry("bob", "two")).unwrap();
+        hup();
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        while a.verify("two").await.is_err() {
+            assert!(tokio::time::Instant::now() < deadline, "reload not seen");
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert!(a.verify("one").await.is_err());
+        stop.cancel();
+        task.await.unwrap();
+    }
+
+    #[test]
+    fn admin_flag_defaults_off_and_is_collected() {
+        let text = format!(
+            "{}{}admin = true\n{}admin = false\n",
+            entry("alice", "a"),
+            entry("root", "r"),
+            entry("bob", "b")
+        );
+        let a = TokenFileAuth::from_toml_str(&text).unwrap();
+        assert_eq!(a.len(), 3);
+        assert_eq!(a.admin_ids(), [UserId::from("root")]);
+        assert!(TokenFileAuth::from_toml_str(&entry("x", "y"))
+            .unwrap()
+            .admin_ids()
+            .is_empty());
+        let bad = format!("{}admin = \"yes\"\n", entry("x", "y"));
+        assert!(TokenFileAuth::from_toml_str(&bad).is_err());
     }
 }

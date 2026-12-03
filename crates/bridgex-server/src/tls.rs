@@ -307,4 +307,44 @@ mod tests {
             Err(TlsError::Rustls(_))
         ));
     }
+
+    #[test]
+    fn malformed_pem_blocks_are_read_errors_naming_the_file() {
+        let (c, k) = (Path::new("c.pem"), Path::new("k.pem"));
+        let bad_cert = b"-----BEGIN CERTIFICATE-----\n!!!\n-----END CERTIFICATE-----\n";
+        match acceptors_from_pem(bad_cert, b"", c, k) {
+            Err(TlsError::Read { path, .. }) => assert_eq!(path, c),
+            other => panic!("{:?}", other.err()),
+        }
+        let cert = rcgen::generate_simple_self_signed(vec!["a.test".into()]).unwrap();
+        let bad_key = b"-----BEGIN PRIVATE KEY-----\n!!!\n-----END PRIVATE KEY-----\n";
+        match acceptors_from_pem(cert.cert.pem().as_bytes(), bad_key, c, k) {
+            Err(TlsError::Read { path, .. }) => assert_eq!(path, k),
+            other => panic!("{:?}", other.err()),
+        }
+        // Well-formed PEM wrapper around bytes that are not a key.
+        let junk_key = b"-----BEGIN PRIVATE KEY-----\nAAAA\n-----END PRIVATE KEY-----\n";
+        assert!(acceptors_from_pem(cert.cert.pem().as_bytes(), junk_key, c, k).is_err());
+    }
+
+    #[tokio::test]
+    async fn load_acceptors_reports_missing_files_with_their_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let (c, k) = (dir.path().join("c.pem"), dir.path().join("k.pem"));
+        match load_acceptors(&c, &k).await {
+            Err(TlsError::Read { path, .. }) => assert_eq!(path, c),
+            other => panic!("{:?}", other.err()),
+        }
+        let cert = rcgen::generate_simple_self_signed(vec!["a.test".into()]).unwrap();
+        std::fs::write(&c, cert.cert.pem()).unwrap();
+        match load_acceptors(&c, &k).await {
+            Err(TlsError::Read { path, .. }) => assert_eq!(path, k),
+            other => panic!("{:?}", other.err()),
+        }
+        std::fs::write(&k, cert.key_pair.serialize_pem()).unwrap();
+        let acc = load_acceptors(&c, &k).await.unwrap();
+        acc.reloader.reload().await.unwrap();
+        std::fs::remove_file(&k).unwrap();
+        assert!(acc.reloader.reload().await.is_err());
+    }
 }

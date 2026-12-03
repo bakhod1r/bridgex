@@ -115,3 +115,149 @@ async fn reject(data: &mut BoxIo) {
         tracing::debug!(error = %e, "502 delivery interrupted");
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use bridgex_proto::FrameReader;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    use super::*;
+
+    async fn target(protocol: Protocol, data_addr: SocketAddr, local_port: u16) -> Target {
+        Target {
+            protocol,
+            local_host: "127.0.0.1".into(),
+            local_port,
+            data_addr,
+            tunnel_id: "tid".into(),
+            dialer: Dialer::for_server("127.0.0.1:1", true, None).await.unwrap(),
+        }
+    }
+
+    async fn closed_port() -> u16 {
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        l.local_addr().unwrap().port()
+    }
+
+    #[test]
+    fn bad_gateway_has_matching_content_length() {
+        let raw = String::from_utf8(bad_gateway()).unwrap();
+        let (head, body) = raw.split_once("\r\n\r\n").unwrap();
+        assert!(head.starts_with("HTTP/1.1 502 Bad Gateway"));
+        assert!(head.contains(&format!("Content-Length: {}", body.len())));
+    }
+
+    #[tokio::test]
+    async fn unreachable_data_port_drops_quietly() {
+        let t = target(
+            Protocol::Http,
+            format!("127.0.0.1:{}", closed_port().await)
+                .parse()
+                .unwrap(),
+            closed_port().await,
+        )
+        .await;
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            handle(&t, 1, CancellationToken::new()),
+        )
+        .await
+        .expect("handle hung");
+    }
+
+    #[tokio::test]
+    async fn tcp_tunnel_with_dead_local_service_pairs_then_closes_without_502() {
+        let data = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let t = target(
+            Protocol::Tcp,
+            data.local_addr().unwrap(),
+            closed_port().await,
+        )
+        .await;
+        let fwd = tokio::spawn(async move { handle(&t, 5, CancellationToken::new()).await });
+        let (sock, _) = data.accept().await.unwrap();
+        let mut rd = FrameReader::new(sock);
+        let pair = rd.read::<bridgex_proto::Pair>().await.unwrap();
+        assert_eq!((pair.conn_id, pair.tunnel_id.as_str()), (5, "tid"));
+        let (mut sock, buffered) = rd.into_parts();
+        let mut rest = buffered.to_vec();
+        sock.read_to_end(&mut rest).await.unwrap();
+        assert!(rest.is_empty(), "raw TCP must not get HTTP bytes: {rest:?}");
+        fwd.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn splices_both_directions_after_pairing() {
+        let data = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let local = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let t = target(
+            Protocol::Tcp,
+            data.local_addr().unwrap(),
+            local.local_addr().unwrap().port(),
+        )
+        .await;
+        let fwd = tokio::spawn(async move { handle(&t, 6, CancellationToken::new()).await });
+        let (mut svc, _) = local.accept().await.unwrap();
+        let (sock, _) = data.accept().await.unwrap();
+        let mut rd = FrameReader::new(sock);
+        rd.read::<bridgex_proto::Pair>().await.unwrap();
+        let (mut sock, buffered) = rd.into_parts();
+        assert!(buffered.is_empty());
+        sock.write_all(b"ping").await.unwrap();
+        let mut buf = [0u8; 4];
+        svc.read_exact(&mut buf).await.unwrap();
+        assert_eq!(&buf, b"ping");
+        svc.write_all(b"pong").await.unwrap();
+        sock.read_exact(&mut buf).await.unwrap();
+        assert_eq!(&buf, b"pong");
+        drop(svc);
+        drop(sock);
+        tokio::time::timeout(Duration::from_secs(5), fwd)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn pairing_stops_when_server_hangs_up_before_we_write() {
+        let data = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = data.local_addr().unwrap();
+        let t = target(Protocol::Http, addr, closed_port().await).await;
+        // Accept and immediately close so the pair write or later steps see a dead peer.
+        tokio::spawn(async move {
+            let (s, _) = data.accept().await.unwrap();
+            drop(s);
+        });
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            handle(&t, 7, CancellationToken::new()),
+        )
+        .await
+        .expect("handle hung");
+    }
+
+    #[tokio::test]
+    async fn cancel_aborts_a_stuck_forward() {
+        let data = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let local = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let t = target(
+            Protocol::Tcp,
+            data.local_addr().unwrap(),
+            local.local_addr().unwrap().port(),
+        )
+        .await;
+        let cancel = CancellationToken::new();
+        let c2 = cancel.clone();
+        let fwd = tokio::spawn(async move { handle(&t, 8, c2).await });
+        let (_svc, _) = local.accept().await.unwrap();
+        let (_sock, _) = data.accept().await.unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(!fwd.is_finished(), "idle splice should keep running");
+        cancel.cancel();
+        tokio::time::timeout(Duration::from_secs(5), fwd)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+}

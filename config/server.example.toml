@@ -36,3 +36,20 @@ shutdown_grace_secs = 30
 # allowed_orgs = ["acme"]      # members of these orgs (client token needs read:org)
 # allow_any_user = false       # explicit opt-in for any valid GitHub account
 # cache_ttl_secs = 600
+
+# Admin console (see ADMIN_PLAN.md). Everything below is OFF unless [state] and
+# [admin] enabled = true are set; without [state] the server behaves as before.
+# [state]
+# dir = "/var/lib/bridgex"        # SQLite lives at <dir>/bridgex.db
+# [retention]
+# request_log_days = 30
+# [request_log]
+# ip_mode = "truncated"           # "truncated" (IPv4 /24, IPv6 /48) | "full"
+# [admin]
+# enabled = true
+# host = ""                       # default: domain; must not be a subdomain of it
+# admin_users = ["alice"]         # GitHub logins; second OAuth app, web login only
+# github_client_id = "..."
+# github_client_secret_file = "/opt/bridgex/github_oauth_secret"
+# [registration]
+# mode = "allow_list"             # "approval" needs [state] and [github]

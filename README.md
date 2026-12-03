@@ -32,6 +32,25 @@
 - **Request inspector** (`bridgex-debug`) to see every request that goes through a tunnel.
 - **Auth**: token file or GitHub login with allow-lists.
 
+## Admin console (in development)
+
+The server will serve an approval-gated admin console at `https://<domain>/admin`: live tunnels, per-user
+requests, traffic and rate limits, statistics, an audit log and a setup checker. Sign-in is GitHub or Google.
+The screenshots below come from the design mock in [`console-mock/`](console-mock) (simulated data);
+the real console is built in phases, see [`ADMIN_PLAN.md`](ADMIN_PLAN.md).
+
+| | |
+|---|---|
+| ![Sign in with GitHub or Google](docs/assets/screenshots/login.png) | ![Overview with KPIs, traffic and status codes](docs/assets/screenshots/overview.png) |
+| **Sign in**: GitHub and Google, new accounts wait for approval | **Overview**: KPIs, traffic, status codes, top users |
+| ![Users with requests, traffic and per-user rate limits](docs/assets/screenshots/users.png) | ![Statistics: bandwidth, latency percentiles, distribution](docs/assets/screenshots/statistics.png) |
+| **Users**: requests, traffic, editable rate limit, approve/block | **Statistics**: bandwidth, p50/p95/p99, distribution |
+| ![Setup and DNS checks](docs/assets/screenshots/setup-dns.png) | ![Collapsed sidebar](docs/assets/screenshots/sidebar-collapsed.png) |
+| **Setup & DNS**: records, `server.toml`, one-click checks | **Collapsible sidebar** |
+
+Preview the mock locally (served at `/admin`, like the real console): `python3 console-mock/serve.py` then open
+<http://127.0.0.1:5180/admin>.
+
 ## Quick start
 
 You need a bridgex server (yours or a friend's: see [Run your own server](#run-your-own-server)) and its token.
@@ -82,6 +101,17 @@ GitHub login (needs a `[github]` section on the server):
 3. **Firewall:** open `4321` (control), the private data range and the public TCP range
    (defaults `20000-29999` and `30000-39999`; `40000-40999` and `41000-41999` in the Docker and
    systemd examples), plus `80`/`443` or your reverse proxy's ports.
+
+### Verify the setup
+
+```sh
+scripts/check-setup.sh tunnel.example.com <server-ip>
+```
+
+Checks DNS (apex and wildcard records, same IP), the certificate on the control port (covers the domain and
+`*.domain`, not expiring soon), the control port, and the edge (unknown tunnels answer 404, HTTP redirects to
+HTTPS). Every failure prints a fix; the exit code is 0 only when everything passes. Needs `dig`, `openssl`,
+`curl` and `nc`.
 
 ### One command (Linux, systemd)
 
@@ -211,6 +241,17 @@ Control frames are a `u32` big-endian length plus JSON (max 64 KiB); everything 
 | `limits.unpaired_data_conns_per_tunnel` | `2 x conns_per_tunnel` | Private-port sockets per tunnel that have not paired yet; extra sockets are closed at once |
 | `limits.shutdown_grace_secs` | 30 | In-flight transfers get this long on shutdown |
 | `[github]` | disabled | `enabled`, `allowed_users`, `allowed_orgs`, `allow_any_user`, `cache_ttl_secs` |
+| `[state]` | unset (console off) | `dir` (SQLite at `<dir>/bridgex.db`), `event_queue` 8192, `writer_batch` 500, `writer_flush_ms` 1000 |
+| `[retention]` | see right | `request_log_days` 30, `request_log_max_rows` 5000000, `minute_rollup_days` 7, `hour_rollup_days` 400, `tunnel_history_days` 90 (audit log is never pruned automatically) |
+| `[request_log]` | `enabled = true` | `ip_mode` `"truncated"` (default: IPv4 /24, IPv6 /48 stored) or `"full"`; `log_paths` true; `sample_rate` 1.0 (rollups are never sampled) |
+| `[admin]` | `enabled = false` | `host` (default `domain`), `admin_users` (GitHub logins), `github_client_id`, `github_client_secret_file` (second GitHub OAuth app, web login only), `github_oauth_base`, `session_idle_mins` 30, `session_max_hours` 12, `login_per_min` 10, `sse_max_clients` 32, `sse_tick_secs` 2, `dev_insecure_http` false. Enabling needs `[state]`, a non-empty `admin_users`, client id and secret file |
+| `[registration]` | `mode = "allow_list"` | `mode` `"allow_list"` (current behavior) or `"approval"` (needs `[state]` and `[github]`); `default_max_tunnels` (0 = `limits.tunnels_per_user`) |
+
+The admin console is planned in [ADMIN_PLAN.md](ADMIN_PLAN.md). These keys are accepted and
+validated today but nothing acts on them yet; with no `[state]` section the server behaves exactly
+as before, and old binaries ignore the new sections. `tokens.toml` entries may carry
+`admin = true` (reserved for the loopback admin API; old binaries reject that key, so remove it
+before rolling back).
 
 CLI overrides: `--domain --control-addr --http-addr --https-addr --admin-addr --tokens-file`.
 Metrics: `bridgex_tunnels_active`, `bridgex_public_conns_total`, `bridgex_pending_conns`,

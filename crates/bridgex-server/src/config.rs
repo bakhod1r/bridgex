@@ -157,6 +157,308 @@ impl GithubConfig {
     }
 }
 
+/// Persistent state (SQLite); the admin console and everything built on it needs it.
+/// Absent section = all console features off (behaves like v0.1.x).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StateConfig {
+    /// Directory holding `bridgex.db`.
+    pub dir: PathBuf,
+    #[serde(default = "default_event_queue")]
+    pub event_queue: usize,
+    #[serde(default = "default_writer_batch")]
+    pub writer_batch: usize,
+    #[serde(default = "default_writer_flush_ms")]
+    pub writer_flush_ms: u64,
+}
+
+fn default_event_queue() -> usize {
+    8192
+}
+
+fn default_writer_batch() -> usize {
+    500
+}
+
+fn default_writer_flush_ms() -> u64 {
+    1000
+}
+
+impl StateConfig {
+    fn validate(&self) -> Result<(), ConfigError> {
+        let bad = |m: &str| Err(ConfigError::Invalid(m.to_owned()));
+        if self.dir.as_os_str().is_empty() {
+            return bad("state.dir must not be empty");
+        }
+        if !(1..=1_000_000).contains(&self.event_queue) {
+            return bad("state.event_queue must be 1..=1000000");
+        }
+        if !(1..=10_000).contains(&self.writer_batch) {
+            return bad("state.writer_batch must be 1..=10000");
+        }
+        if !(10..=60_000).contains(&self.writer_flush_ms) {
+            return bad("state.writer_flush_ms must be 10..=60000");
+        }
+        Ok(())
+    }
+}
+
+/// How long console data is kept. The audit log is never pruned automatically.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct RetentionConfig {
+    pub request_log_days: u32,
+    pub request_log_max_rows: u64,
+    pub minute_rollup_days: u32,
+    pub hour_rollup_days: u32,
+    pub tunnel_history_days: u32,
+}
+
+impl Default for RetentionConfig {
+    fn default() -> Self {
+        Self {
+            request_log_days: 30,
+            request_log_max_rows: 5_000_000,
+            minute_rollup_days: 7,
+            hour_rollup_days: 400,
+            tunnel_history_days: 90,
+        }
+    }
+}
+
+const MAX_RETENTION_DAYS: u32 = 3650;
+
+impl RetentionConfig {
+    fn validate(&self) -> Result<(), ConfigError> {
+        let days = [
+            ("request_log_days", self.request_log_days),
+            ("minute_rollup_days", self.minute_rollup_days),
+            ("hour_rollup_days", self.hour_rollup_days),
+            ("tunnel_history_days", self.tunnel_history_days),
+        ];
+        for (name, v) in days {
+            if !(1..=MAX_RETENTION_DAYS).contains(&v) {
+                return Err(ConfigError::Invalid(format!(
+                    "retention.{name} must be 1..={MAX_RETENTION_DAYS}"
+                )));
+            }
+        }
+        if self.request_log_max_rows == 0 {
+            return Err(ConfigError::Invalid(
+                "retention.request_log_max_rows must be >= 1".to_owned(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// How client IPs are persisted in the request log.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum IpMode {
+    /// IPv4 /24 and IPv6 /48 only.
+    #[default]
+    Truncated,
+    /// Full addresses (operator opt-in).
+    Full,
+}
+
+/// What the request log records.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct RequestLogConfig {
+    pub enabled: bool,
+    pub ip_mode: IpMode,
+    /// `false` stores only the first path segment.
+    pub log_paths: bool,
+    /// Fraction of requests stored as rows (rollups are never sampled).
+    pub sample_rate: f64,
+}
+
+impl Default for RequestLogConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            ip_mode: IpMode::Truncated,
+            log_paths: true,
+            sample_rate: 1.0,
+        }
+    }
+}
+
+impl RequestLogConfig {
+    fn validate(&self) -> Result<(), ConfigError> {
+        if !(0.0..=1.0).contains(&self.sample_rate) {
+            return Err(ConfigError::Invalid(
+                "request_log.sample_rate must be within 0.0..=1.0".to_owned(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Admin web console (served on the apex host). Off unless `enabled = true`.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct AdminConfig {
+    pub enabled: bool,
+    /// Console host; empty = the base domain.
+    pub host: String,
+    /// GitHub logins allowed to sign in (case-insensitive).
+    pub admin_users: Vec<String>,
+    /// Second GitHub OAuth app, used only for web login (not the CLI device-flow app).
+    pub github_client_id: String,
+    /// File holding that app's client secret.
+    pub github_client_secret_file: Option<PathBuf>,
+    /// GitHub web base URL; tests point it at a mock.
+    pub github_oauth_base: String,
+    pub session_idle_mins: u32,
+    pub session_max_hours: u32,
+    pub login_per_min: u32,
+    pub sse_max_clients: usize,
+    pub sse_tick_secs: u32,
+    /// Allow plain HTTP from loopback peers (tests and local dev only).
+    pub dev_insecure_http: bool,
+}
+
+impl Default for AdminConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            host: String::new(),
+            admin_users: Vec::new(),
+            github_client_id: String::new(),
+            github_client_secret_file: None,
+            github_oauth_base: "https://github.com".to_owned(),
+            session_idle_mins: 30,
+            session_max_hours: 12,
+            login_per_min: 10,
+            sse_max_clients: 32,
+            sse_tick_secs: 2,
+            dev_insecure_http: false,
+        }
+    }
+}
+
+fn valid_host(h: &str) -> bool {
+    !h.is_empty()
+        && h.len() <= 253
+        && !h.starts_with('.')
+        && !h.ends_with('.')
+        && h.bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'.')
+}
+
+fn valid_github_login(l: &str) -> bool {
+    !l.is_empty() && l.len() <= 39 && l.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+}
+
+impl AdminConfig {
+    /// Console host after applying the default (the base domain).
+    pub fn effective_host<'a>(&'a self, domain: &'a str) -> &'a str {
+        if self.host.is_empty() {
+            domain
+        } else {
+            &self.host
+        }
+    }
+
+    fn validate(&self, domain: &str, has_state: bool) -> Result<(), ConfigError> {
+        let bad = |m: &str| Err(ConfigError::Invalid(m.to_owned()));
+        if !(1..=1440).contains(&self.session_idle_mins) {
+            return bad("admin.session_idle_mins must be 1..=1440");
+        }
+        if !(1..=720).contains(&self.session_max_hours) {
+            return bad("admin.session_max_hours must be 1..=720");
+        }
+        if u64::from(self.session_idle_mins) > u64::from(self.session_max_hours) * 60 {
+            return bad("admin.session_idle_mins must not exceed session_max_hours");
+        }
+        if !(1..=1000).contains(&self.login_per_min) {
+            return bad("admin.login_per_min must be 1..=1000");
+        }
+        if !(1..=10_000).contains(&self.sse_max_clients) {
+            return bad("admin.sse_max_clients must be 1..=10000");
+        }
+        if !(1..=60).contains(&self.sse_tick_secs) {
+            return bad("admin.sse_tick_secs must be 1..=60");
+        }
+        if !self.enabled {
+            return Ok(());
+        }
+        if !has_state {
+            return bad("admin.enabled requires a [state] section");
+        }
+        if self.admin_users.is_empty() {
+            return bad("admin.enabled requires at least one admin_users entry");
+        }
+        if !self.admin_users.iter().all(|u| valid_github_login(u)) {
+            return bad("admin.admin_users entries must be valid GitHub logins");
+        }
+        if self.github_client_id.trim().is_empty() {
+            return bad("admin.enabled requires github_client_id");
+        }
+        if self
+            .github_client_secret_file
+            .as_ref()
+            .map_or(true, |p| p.as_os_str().is_empty())
+        {
+            return bad("admin.enabled requires github_client_secret_file");
+        }
+        if !(self.github_oauth_base.starts_with("https://")
+            || self.github_oauth_base.starts_with("http://"))
+        {
+            return bad("admin.github_oauth_base must be an http(s) URL");
+        }
+        if !self.host.is_empty() {
+            if !valid_host(&self.host) {
+                return bad("admin.host must be a lowercase hostname without port or path");
+            }
+            if self.host.ends_with(&format!(".{domain}")) {
+                return bad("admin.host must not be a subdomain of domain (tunnels could take it)");
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Who may open tunnels.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RegistrationMode {
+    /// Today's behavior: allow-lists decide.
+    #[default]
+    AllowList,
+    /// New identities wait for admin approval.
+    Approval,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct RegistrationConfig {
+    pub mode: RegistrationMode,
+    /// Tunnel cap for newly approved users; `0` = `limits.tunnels_per_user`.
+    pub default_max_tunnels: usize,
+}
+
+impl RegistrationConfig {
+    fn validate(&self, has_state: bool, github_enabled: bool) -> Result<(), ConfigError> {
+        let bad = |m: &str| Err(ConfigError::Invalid(m.to_owned()));
+        if self.default_max_tunnels > 10_000 {
+            return bad("registration.default_max_tunnels must be <= 10000");
+        }
+        if self.mode == RegistrationMode::Approval {
+            if !has_state {
+                return bad("registration.mode = \"approval\" requires a [state] section");
+            }
+            if !github_enabled {
+                return bad("registration.mode = \"approval\" requires [github] enabled");
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Top-level server configuration.
 #[derive(Debug, Clone, Deserialize)]
 pub struct Config {
@@ -223,6 +525,17 @@ pub struct Config {
     pub limits: Limits,
     #[serde(default)]
     pub github: GithubConfig,
+    /// Console state; `None` keeps every console feature off.
+    #[serde(default)]
+    pub state: Option<StateConfig>,
+    #[serde(default)]
+    pub retention: RetentionConfig,
+    #[serde(default)]
+    pub request_log: RequestLogConfig,
+    #[serde(default)]
+    pub admin: AdminConfig,
+    #[serde(default)]
+    pub registration: RegistrationConfig,
 }
 
 fn default_true() -> bool {
@@ -286,6 +599,11 @@ impl Config {
             allow_unverified_cname: false,
             limits: Limits::default(),
             github: GithubConfig::default(),
+            state: None,
+            retention: RetentionConfig::default(),
+            request_log: RequestLogConfig::default(),
+            admin: AdminConfig::default(),
+            registration: RegistrationConfig::default(),
         }
     }
 
@@ -337,6 +655,14 @@ impl Config {
             return bad("http_redirect requires https_addr");
         }
         self.github.validate()?;
+        if let Some(state) = &self.state {
+            state.validate()?;
+        }
+        self.retention.validate()?;
+        self.request_log.validate()?;
+        self.admin.validate(&self.domain, self.state.is_some())?;
+        self.registration
+            .validate(self.state.is_some(), self.github.enabled)?;
         let l = &self.limits;
         if l.tunnels_per_user == 0 {
             return bad("limits.tunnels_per_user must be >= 1");
@@ -495,5 +821,431 @@ mod tests {
         cfg.http_redirect = false;
         cfg.public_tcp_port_range = [5, 1];
         assert!(cfg.validate().is_err());
+    }
+
+    fn github_on() -> Config {
+        let mut cfg = Config::new("x.dev", "t");
+        cfg.github.enabled = true;
+        cfg.github.allow_any_user = true;
+        cfg
+    }
+
+    #[test]
+    fn github_settings_are_bounds_checked_only_when_enabled() {
+        github_on().validate().unwrap();
+
+        let mut cfg = github_on();
+        cfg.github.allowed_users = vec!["  ".into()];
+        assert!(cfg
+            .validate()
+            .unwrap_err()
+            .to_string()
+            .contains("must not be empty"));
+        let mut cfg = github_on();
+        cfg.github.allowed_orgs = vec![String::new()];
+        assert!(cfg.validate().is_err());
+
+        for secs in [0, 61] {
+            let mut cfg = github_on();
+            cfg.github.request_timeout_secs = secs;
+            assert!(cfg
+                .validate()
+                .unwrap_err()
+                .to_string()
+                .contains("request_timeout_secs"));
+        }
+        let mut cfg = github_on();
+        cfg.github.cache_ttl_secs = 3601;
+        assert!(cfg
+            .validate()
+            .unwrap_err()
+            .to_string()
+            .contains("cache_ttl_secs"));
+        let mut cfg = github_on();
+        cfg.github.api_base = "ftp://example.com".into();
+        assert!(cfg.validate().unwrap_err().to_string().contains("api_base"));
+        cfg.github.api_base = "http://127.0.0.1:1".into();
+        cfg.validate().unwrap();
+
+        // Disabled: nonsense is ignored.
+        let mut cfg = Config::new("x.dev", "t");
+        cfg.github.request_timeout_secs = 0;
+        cfg.github.api_base = "nope".into();
+        cfg.validate().unwrap();
+    }
+
+    #[test]
+    fn port_ranges_must_be_zero_zero_or_real() {
+        for bad in [[0, 5], [5, 0], [9, 3]] {
+            let mut cfg = Config::new("x.dev", "t");
+            cfg.private_port_range = bad;
+            assert!(cfg.validate().is_err(), "{bad:?}");
+            let mut cfg = Config::new("x.dev", "t");
+            cfg.public_tcp_port_range = bad;
+            assert!(cfg.validate().is_err(), "{bad:?}");
+        }
+        let mut cfg = Config::new("x.dev", "t");
+        cfg.private_port_range = [4000, 4000];
+        cfg.validate().unwrap();
+    }
+
+    #[test]
+    fn limits_are_bounds_checked() {
+        type Tweak = fn(&mut Config);
+        let tweaks: [(&str, Tweak); 7] = [
+            ("tunnels_per_user", |c| c.limits.tunnels_per_user = 0),
+            ("conns_per_tunnel", |c| c.limits.conns_per_tunnel = 0),
+            ("conns_per_tunnel", |c| {
+                c.limits.conns_per_tunnel = usize::MAX
+            }),
+            ("unpaired_data_conns_per_tunnel", |c| {
+                c.limits.unpaired_data_conns_per_tunnel = Some(0);
+            }),
+            ("heartbeat", |c| c.limits.heartbeat_miss_limit = 0),
+            ("idle_timeout_secs", |c| c.limits.idle_timeout_secs = 0),
+            ("http_head_max_bytes", |c| {
+                c.limits.http_head_max_bytes = 255
+            }),
+        ];
+        for (what, tweak) in tweaks {
+            let mut cfg = Config::new("x.dev", "t");
+            tweak(&mut cfg);
+            let err = cfg.validate().unwrap_err().to_string();
+            assert!(err.contains(what), "{what}: {err}");
+        }
+        let mut cfg = Config::new("x.dev", "t");
+        cfg.limits.http_head_max_bytes = 256;
+        cfg.validate().unwrap();
+    }
+
+    #[test]
+    fn domain_rules() {
+        for bad in ["", ".x.dev", "X.dev"] {
+            let cfg = Config::new(bad, "t");
+            assert!(cfg.validate().is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn load_reports_missing_and_malformed_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let err = Config::load(&dir.path().join("none.toml")).unwrap_err();
+        assert!(matches!(err, ConfigError::Read { .. }), "{err:?}");
+        let p = dir.path().join("bad.toml");
+        std::fs::write(&p, "domain = [").unwrap();
+        assert!(matches!(
+            Config::load(&p).unwrap_err(),
+            ConfigError::Parse(_)
+        ));
+        std::fs::write(&p, "domain = \"UP.dev\"\ntokens_file = \"t\"\n").unwrap();
+        assert!(matches!(
+            Config::load(&p).unwrap_err(),
+            ConfigError::Invalid(_)
+        ));
+        std::fs::write(
+            &p,
+            "domain = \"a.dev\"\ntokens_file = \"t\"\n[github]\nenabled = true\nallow_any_user_typo = true\n",
+        )
+        .unwrap();
+        assert!(
+            Config::load(&p).is_err(),
+            "unknown [github] keys must be refused"
+        );
+    }
+
+    const ALL_SECTIONS: &str = r#"
+domain = "x.dev"
+tokens_file = "t.toml"
+[github]
+enabled = true
+allowed_users = ["alice"]
+[state]
+dir = "/var/lib/bridgex"
+event_queue = 100
+writer_batch = 10
+writer_flush_ms = 50
+[retention]
+request_log_days = 14
+request_log_max_rows = 1000
+minute_rollup_days = 2
+hour_rollup_days = 30
+tunnel_history_days = 10
+[request_log]
+enabled = false
+ip_mode = "full"
+log_paths = false
+sample_rate = 0.5
+[admin]
+enabled = true
+host = "console.example.org"
+admin_users = ["Alice", "bob-1"]
+github_client_id = "cid"
+github_client_secret_file = "/opt/bridgex/secret"
+github_oauth_base = "http://127.0.0.1:1"
+session_idle_mins = 5
+session_max_hours = 1
+login_per_min = 3
+sse_max_clients = 4
+sse_tick_secs = 5
+dev_insecure_http = true
+[registration]
+mode = "approval"
+default_max_tunnels = 7
+"#;
+
+    fn full() -> Config {
+        toml::from_str(ALL_SECTIONS).unwrap()
+    }
+
+    fn err_of(c: &Config) -> String {
+        c.validate().unwrap_err().to_string()
+    }
+
+    #[test]
+    fn defaults_keep_console_off() {
+        let cfg = Config::new("x.dev", "t");
+        cfg.validate().unwrap();
+        assert!(cfg.state.is_none());
+        assert!(!cfg.admin.enabled);
+        assert_eq!(cfg.registration.mode, RegistrationMode::AllowList);
+        assert_eq!(cfg.request_log.ip_mode, IpMode::Truncated);
+        assert_eq!(cfg.retention.request_log_days, 30);
+        assert_eq!(cfg.admin.github_oauth_base, "https://github.com");
+        assert_eq!(cfg.admin.effective_host("x.dev"), "x.dev");
+        let parsed: Config = toml::from_str("domain=\"x.dev\"\ntokens_file=\"t\"").unwrap();
+        assert!(parsed.state.is_none() && !parsed.admin.enabled);
+        // Empty sections are accepted and equal the defaults.
+        let parsed: Config = toml::from_str(
+            "domain=\"x.dev\"\ntokens_file=\"t\"\n[retention]\n[request_log]\n[admin]\n[registration]",
+        )
+        .unwrap();
+        parsed.validate().unwrap();
+        assert!(!parsed.admin.enabled);
+    }
+
+    #[test]
+    fn all_new_sections_parse_and_validate() {
+        let cfg = full();
+        cfg.validate().unwrap();
+        let st = cfg.state.as_ref().unwrap();
+        assert_eq!(
+            (st.event_queue, st.writer_batch, st.writer_flush_ms),
+            (100, 10, 50)
+        );
+        assert_eq!(cfg.request_log.ip_mode, IpMode::Full);
+        assert_eq!(cfg.registration.mode, RegistrationMode::Approval);
+        assert_eq!(cfg.admin.effective_host("x.dev"), "console.example.org");
+        let only_dir: Config =
+            toml::from_str("domain=\"x.dev\"\ntokens_file=\"t\"\n[state]\ndir=\"/d\"").unwrap();
+        only_dir.validate().unwrap();
+        let st = only_dir.state.unwrap();
+        assert_eq!(
+            (st.event_queue, st.writer_batch, st.writer_flush_ms),
+            (8192, 500, 1000)
+        );
+    }
+
+    #[test]
+    fn old_binary_shape_ignores_new_sections() {
+        // Mirrors the pre-admin `Config`: no new fields and no deny_unknown_fields on the top
+        // level. Rollback safety: an old binary must still parse a new config file.
+        #[derive(Deserialize)]
+        #[allow(dead_code)]
+        struct OldConfig {
+            domain: String,
+            tokens_file: PathBuf,
+            #[serde(default)]
+            github: GithubConfig,
+            #[serde(default)]
+            limits: Limits,
+        }
+        let old: OldConfig = toml::from_str(ALL_SECTIONS).unwrap();
+        assert_eq!(old.domain, "x.dev");
+        // The new keys must not live inside `[github]`, which old binaries reject.
+        assert!(toml::from_str::<GithubConfig>("oauth_base = \"x\"").is_err());
+    }
+
+    #[test]
+    fn unknown_keys_in_new_sections_are_refused() {
+        for section in [
+            "state\ndir=\"/d\"\nbogus=1",
+            "retention\nbogus=1",
+            "request_log\nbogus=1",
+            "admin\nbogus=1",
+            "registration\nbogus=1",
+        ] {
+            let text = format!("domain=\"x.dev\"\ntokens_file=\"t\"\n[{section}");
+            assert!(toml::from_str::<Config>(&text).is_err(), "{section}");
+        }
+        for bad in [
+            "[request_log]\nip_mode=\"truncate\"",
+            "[registration]\nmode=\"open\"",
+            "[state]",
+        ] {
+            let text = format!("domain=\"x.dev\"\ntokens_file=\"t\"\n{bad}");
+            assert!(toml::from_str::<Config>(&text).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn state_rules() {
+        type Tweak = fn(&mut StateConfig);
+        let cases: [(&str, Tweak); 7] = [
+            ("state.dir", |s| s.dir = PathBuf::new()),
+            ("event_queue", |s| s.event_queue = 0),
+            ("event_queue", |s| s.event_queue = 1_000_001),
+            ("writer_batch", |s| s.writer_batch = 0),
+            ("writer_batch", |s| s.writer_batch = 10_001),
+            ("writer_flush_ms", |s| s.writer_flush_ms = 9),
+            ("writer_flush_ms", |s| s.writer_flush_ms = 60_001),
+        ];
+        for (what, tweak) in cases {
+            let mut cfg = full();
+            tweak(cfg.state.as_mut().unwrap());
+            assert!(err_of(&cfg).contains(what), "{what}");
+        }
+    }
+
+    #[test]
+    fn retention_rules() {
+        type Tweak = fn(&mut RetentionConfig);
+        let cases: [(&str, Tweak); 9] = [
+            ("request_log_days", |r| r.request_log_days = 0),
+            ("request_log_days", |r| r.request_log_days = 3651),
+            ("minute_rollup_days", |r| r.minute_rollup_days = 0),
+            ("hour_rollup_days", |r| r.hour_rollup_days = 0),
+            ("tunnel_history_days", |r| r.tunnel_history_days = 0),
+            ("minute_rollup_days", |r| r.minute_rollup_days = 4000),
+            ("hour_rollup_days", |r| r.hour_rollup_days = 4000),
+            ("tunnel_history_days", |r| r.tunnel_history_days = 4000),
+            ("request_log_max_rows", |r| r.request_log_max_rows = 0),
+        ];
+        for (what, tweak) in cases {
+            let mut cfg = Config::new("x.dev", "t");
+            tweak(&mut cfg.retention);
+            assert!(err_of(&cfg).contains(what), "{what}");
+        }
+        let mut cfg = Config::new("x.dev", "t");
+        cfg.retention.request_log_days = 3650;
+        cfg.validate().unwrap();
+    }
+
+    #[test]
+    fn request_log_sample_rate_bounds() {
+        for bad in [-0.1, 1.1, f64::NAN, f64::INFINITY] {
+            let mut cfg = Config::new("x.dev", "t");
+            cfg.request_log.sample_rate = bad;
+            assert!(err_of(&cfg).contains("sample_rate"), "{bad}");
+        }
+        for ok in [0.0, 0.25, 1.0] {
+            let mut cfg = Config::new("x.dev", "t");
+            cfg.request_log.sample_rate = ok;
+            cfg.validate().unwrap();
+        }
+    }
+
+    #[test]
+    fn admin_enabled_requirements() {
+        type Tweak = fn(&mut Config);
+        let cases: [(&str, Tweak); 12] = [
+            ("[state]", |c| c.state = None),
+            ("admin_users", |c| c.admin.admin_users.clear()),
+            ("valid GitHub logins", |c| {
+                c.admin.admin_users = vec!["a b".into()]
+            }),
+            ("valid GitHub logins", |c| {
+                c.admin.admin_users = vec![String::new()]
+            }),
+            ("valid GitHub logins", |c| {
+                c.admin.admin_users = vec!["a".repeat(40)]
+            }),
+            ("github_client_id", |c| {
+                c.admin.github_client_id = "  ".into()
+            }),
+            ("github_client_secret_file", |c| {
+                c.admin.github_client_secret_file = None
+            }),
+            ("github_client_secret_file", |c| {
+                c.admin.github_client_secret_file = Some(PathBuf::new());
+            }),
+            ("github_oauth_base", |c| {
+                c.admin.github_oauth_base = "ftp://x".into()
+            }),
+            ("admin.host", |c| c.admin.host = "x.dev:8080".into()),
+            ("admin.host", |c| c.admin.host = "Console.dev".into()),
+            ("subdomain", |c| c.admin.host = "console.x.dev".into()),
+        ];
+        for (what, tweak) in cases {
+            let mut cfg = full();
+            tweak(&mut cfg);
+            assert!(err_of(&cfg).contains(what), "{what}: {}", err_of(&cfg));
+        }
+        // Apex and outside hosts are fine; so is a disabled console with junk requirements.
+        let mut cfg = full();
+        cfg.admin.host = "x.dev".into();
+        cfg.validate().unwrap();
+        cfg.admin.host = String::new();
+        cfg.validate().unwrap();
+        for host in ["", ".x.dev", "x.dev."] {
+            assert!(!valid_host(host), "{host:?}");
+        }
+        let mut cfg = Config::new("x.dev", "t");
+        cfg.admin.admin_users = vec!["!!".into()];
+        cfg.validate().unwrap();
+    }
+
+    #[test]
+    fn admin_numeric_bounds() {
+        type Tweak = fn(&mut AdminConfig);
+        let cases: [(&str, Tweak); 9] = [
+            ("session_idle_mins", |a| a.session_idle_mins = 0),
+            ("session_idle_mins", |a| a.session_idle_mins = 1441),
+            ("session_max_hours", |a| a.session_max_hours = 0),
+            ("session_max_hours", |a| a.session_max_hours = 721),
+            ("must not exceed", |a| {
+                a.session_idle_mins = 61;
+                a.session_max_hours = 1;
+            }),
+            ("login_per_min", |a| a.login_per_min = 0),
+            ("sse_max_clients", |a| a.sse_max_clients = 0),
+            ("sse_tick_secs", |a| a.sse_tick_secs = 0),
+            ("sse_tick_secs", |a| a.sse_tick_secs = 61),
+        ];
+        for (what, tweak) in cases {
+            let mut cfg = Config::new("x.dev", "t");
+            tweak(&mut cfg.admin);
+            assert!(err_of(&cfg).contains(what), "{what}");
+        }
+        let mut cfg = Config::new("x.dev", "t");
+        cfg.admin.login_per_min = 1001;
+        assert!(err_of(&cfg).contains("login_per_min"));
+        cfg.admin.login_per_min = 10;
+        cfg.admin.sse_max_clients = 10_001;
+        assert!(err_of(&cfg).contains("sse_max_clients"));
+    }
+
+    #[test]
+    fn registration_rules() {
+        let mut cfg = full();
+        cfg.registration.default_max_tunnels = 10_001;
+        assert!(err_of(&cfg).contains("default_max_tunnels"));
+        let mut cfg = full();
+        cfg.state = None;
+        cfg.admin.enabled = false;
+        assert!(err_of(&cfg).contains("requires a [state]"));
+        let mut cfg = full();
+        cfg.github.enabled = false;
+        assert!(err_of(&cfg).contains("requires [github]"));
+        cfg.registration.mode = RegistrationMode::AllowList;
+        cfg.validate().unwrap();
+    }
+
+    #[test]
+    fn load_reads_new_sections_from_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("c.toml");
+        std::fs::write(&p, ALL_SECTIONS).unwrap();
+        let cfg = Config::load(&p).unwrap();
+        assert!(cfg.admin.enabled);
     }
 }

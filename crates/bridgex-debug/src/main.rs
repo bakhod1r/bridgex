@@ -81,12 +81,9 @@ async fn wait_for_signal() {
     }
 }
 
-#[tokio::main]
-async fn main() -> anyhow::Result<()> {
-    tracing_subscriber::fmt()
-        .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()))
-        .init();
-    match Cli::parse().command {
+/// Run one subcommand until it finishes or `stop` is cancelled.
+async fn run(command: Command, stop: CancellationToken) -> anyhow::Result<()> {
+    match command {
         Command::Frames {
             addr,
             token,
@@ -105,7 +102,7 @@ async fn main() -> anyhow::Result<()> {
             };
             tokio::select! {
                 res = frames::run(opts, |line| eprintln!("{line}")) => res,
-                () = wait_for_signal() => Ok(()),
+                () = stop.cancelled() => Ok(()),
             }
         }
         Command::Inspect {
@@ -124,12 +121,6 @@ async fn main() -> anyhow::Result<()> {
             tracing::info!(%listen, %upstream, "proxying");
             tracing::info!("inspector UI at http://{}/", ui_listener.local_addr()?);
             let store = Arc::new(store::Store::new(history));
-            let stop = CancellationToken::new();
-            let trigger = stop.clone();
-            tokio::spawn(async move {
-                wait_for_signal().await;
-                trigger.cancel();
-            });
             tokio::join!(
                 proxy::serve(
                     proxy_listener,
@@ -143,6 +134,21 @@ async fn main() -> anyhow::Result<()> {
             Ok(())
         }
     }
+}
+
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
+    tracing_subscriber::fmt()
+        .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()))
+        .init();
+    let command = Cli::parse().command;
+    let stop = CancellationToken::new();
+    let trigger = stop.clone();
+    tokio::spawn(async move {
+        wait_for_signal().await;
+        trigger.cancel();
+    });
+    run(command, stop).await
 }
 
 #[cfg(test)]
@@ -165,5 +171,227 @@ mod tests {
             .to_string();
         assert!(help.contains("8090"), "{help}");
         assert!(!help.contains("8081"), "{help}");
+    }
+
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpStream;
+
+    async fn free_addr() -> SocketAddr {
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        l.local_addr().unwrap()
+    }
+
+    async fn http(addr: SocketAddr, req: &str) -> String {
+        let mut s = TcpStream::connect(addr).await.unwrap();
+        s.write_all(req.as_bytes()).await.unwrap();
+        let mut out = Vec::new();
+        s.read_to_end(&mut out).await.unwrap();
+        String::from_utf8_lossy(&out).into_owned()
+    }
+
+    #[test]
+    fn parses_frames_flags() {
+        let cli = Cli::try_parse_from([
+            "bridgex-debug",
+            "frames",
+            "h:1",
+            "--token",
+            "t",
+            "--subdomain",
+            "abc",
+            "--seconds",
+            "3",
+            "--insecure-plaintext",
+        ])
+        .unwrap();
+        let Command::Frames {
+            addr,
+            token,
+            subdomain,
+            seconds,
+            insecure_plaintext,
+            ..
+        } = cli.command
+        else {
+            panic!("not frames");
+        };
+        assert_eq!(addr, "h:1");
+        assert_eq!(token.as_deref(), Some("t"));
+        assert_eq!(subdomain.as_deref(), Some("abc"));
+        assert_eq!(seconds, 3);
+        assert!(insecure_plaintext);
+    }
+
+    #[test]
+    fn inspect_requires_upstream_and_rejects_bad_addr() {
+        assert!(Cli::try_parse_from(["bridgex-debug", "inspect"]).is_err());
+        assert!(Cli::try_parse_from([
+            "bridgex-debug",
+            "inspect",
+            "--upstream",
+            "x:1",
+            "--listen",
+            "nope"
+        ])
+        .is_err());
+        assert!(Cli::try_parse_from(["bridgex-debug"]).is_err());
+    }
+
+    #[tokio::test]
+    async fn inspect_proxies_records_and_stops_on_cancel() {
+        // Upstream answering a fixed response.
+        let up = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let up_addr = up.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let (mut s, _) = up.accept().await.unwrap();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 1024];
+                    let _ = s.read(&mut buf).await;
+                    let _ = s
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                        )
+                        .await;
+                });
+            }
+        });
+        let (listen, ui) = (free_addr().await, free_addr().await);
+        let stop = CancellationToken::new();
+        let task = tokio::spawn(run(
+            Command::Inspect {
+                listen,
+                upstream: up_addr.to_string(),
+                ui,
+                capture_bytes: 1024,
+                history: 10,
+            },
+            stop.clone(),
+        ));
+        // Wait for both listeners.
+        let mut tries = 0;
+        while TcpStream::connect(ui).await.is_err() || TcpStream::connect(listen).await.is_err() {
+            tries += 1;
+            assert!(tries < 200, "listeners never came up");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let resp = http(
+            listen,
+            "GET /hello HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(resp.ends_with("ok"), "{resp}");
+        let mut seen = String::new();
+        for _ in 0..100 {
+            seen = http(
+                ui,
+                "GET /api/requests HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n",
+            )
+            .await;
+            if seen.contains("/hello") && seen.contains("\"status\":200") {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(seen.contains("/hello"), "{seen}");
+        stop.cancel();
+        tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .expect("run did not stop")
+            .unwrap()
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn inspect_fails_when_port_taken() {
+        let taken = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let taken_addr = taken.local_addr().unwrap();
+        let err = run(
+            Command::Inspect {
+                listen: taken_addr,
+                upstream: "x:1".into(),
+                ui: free_addr().await,
+                capture_bytes: 1,
+                history: 1,
+            },
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("binding"), "{err:#}");
+
+        let err = run(
+            Command::Inspect {
+                listen: free_addr().await,
+                upstream: "x:1".into(),
+                ui: taken_addr,
+                capture_bytes: 1,
+                history: 1,
+            },
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("binding"), "{err:#}");
+    }
+
+    #[tokio::test]
+    async fn frames_subdomain_without_token_is_an_error() {
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (_s, _) = l.accept().await.unwrap();
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        });
+        let err = run(
+            Command::Frames {
+                addr: addr.to_string(),
+                token: None,
+                subdomain: Some("abc".into()),
+                seconds: 5,
+                ca_cert: None,
+                insecure_plaintext: false,
+            },
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("--subdomain needs --token"),
+            "{err:#}"
+        );
+    }
+
+    #[tokio::test]
+    async fn frames_stops_when_cancelled() {
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (_s, _) = l.accept().await.unwrap();
+            tokio::time::sleep(Duration::from_secs(10)).await;
+        });
+        let stop = CancellationToken::new();
+        let trigger = stop.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            trigger.cancel();
+        });
+        let res = tokio::time::timeout(
+            Duration::from_secs(5),
+            run(
+                Command::Frames {
+                    addr: addr.to_string(),
+                    token: None,
+                    subdomain: None,
+                    seconds: 60,
+                    ca_cert: None,
+                    insecure_plaintext: false,
+                },
+                stop,
+            ),
+        )
+        .await
+        .expect("did not stop on cancel");
+        assert!(res.is_ok(), "{res:?}");
     }
 }

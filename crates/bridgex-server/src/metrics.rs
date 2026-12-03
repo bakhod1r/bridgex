@@ -86,6 +86,7 @@ pub struct Metrics {
     pair_latency: Histogram,
     auth_failures: IntCounter,
     data_rejected: IntCounterVec,
+    events_dropped: IntCounter,
 }
 
 impl Metrics {
@@ -150,6 +151,12 @@ impl Metrics {
         )
         .expect("static metric");
 
+        let events_dropped = IntCounter::new(
+            "bridgex_console_events_dropped_total",
+            "Console events dropped because the writer queue was full.",
+        )
+        .expect("static metric");
+
         registry
             .register(Box::new(tunnels.clone()))
             .and_then(|()| registry.register(Box::new(control_conns.clone())))
@@ -159,6 +166,7 @@ impl Metrics {
             .and_then(|()| registry.register(Box::new(pair_latency.clone())))
             .and_then(|()| registry.register(Box::new(auth_failures.clone())))
             .and_then(|()| registry.register(Box::new(data_rejected.clone())))
+            .and_then(|()| registry.register(Box::new(events_dropped.clone())))
             .expect("metrics registered once");
 
         for p in PROTOCOLS {
@@ -181,11 +189,17 @@ impl Metrics {
             pair_latency,
             auth_failures,
             data_rejected,
+            events_dropped,
         }
     }
 
     pub fn control_conn(&self) {
         self.control_conns.inc();
+    }
+
+    /// Counter handle for the console event queue's drop count.
+    pub fn events_dropped(&self) -> IntCounter {
+        self.events_dropped.clone()
     }
 
     pub fn auth_failure(&self) {

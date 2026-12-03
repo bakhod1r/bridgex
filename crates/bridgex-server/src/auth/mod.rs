@@ -84,3 +84,71 @@ impl Authenticator for ChainAuth {
         })
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Fixed(Result<&'static str, fn() -> AuthError>);
+
+    impl Authenticator for Fixed {
+        fn verify<'a>(&'a self, _token: &'a str) -> VerifyFuture<'a> {
+            Box::pin(async move {
+                match &self.0 {
+                    Ok(u) => Ok(UserId::from(*u)),
+                    Err(e) => Err(e()),
+                }
+            })
+        }
+    }
+
+    fn chain(parts: Vec<Fixed>) -> ChainAuth {
+        ChainAuth::new(
+            parts
+                .into_iter()
+                .map(|f| Arc::new(f) as Arc<dyn Authenticator>)
+                .collect(),
+        )
+    }
+
+    #[test]
+    fn user_id_formats_never_hide_the_value() {
+        let u = UserId::from("github:alice");
+        assert_eq!(u.as_str(), "github:alice");
+        assert_eq!(u.to_string(), "github:alice");
+        assert_eq!(format!("{u:?}"), "UserId(github:alice)");
+        assert_eq!(u, UserId::from("github:alice"));
+    }
+
+    #[tokio::test]
+    async fn chain_with_no_backends_rejects() {
+        assert!(matches!(
+            chain(vec![]).verify("t").await,
+            Err(AuthError::InvalidToken)
+        ));
+    }
+
+    #[tokio::test]
+    async fn chain_falls_through_invalid_and_returns_first_success() {
+        let c = chain(vec![
+            Fixed(Err(|| AuthError::InvalidToken)),
+            Fixed(Ok("second")),
+            Fixed(Ok("third")),
+        ]);
+        assert_eq!(c.verify("t").await.unwrap().as_str(), "second");
+    }
+
+    #[tokio::test]
+    async fn chain_remembers_backend_failure_but_still_tries_later_backends() {
+        let c = chain(vec![
+            Fixed(Err(|| AuthError::Backend("down".into()))),
+            Fixed(Ok("fallback")),
+        ]);
+        assert_eq!(c.verify("t").await.unwrap().as_str(), "fallback");
+        let c = chain(vec![
+            Fixed(Err(|| AuthError::Backend("down".into()))),
+            Fixed(Err(|| AuthError::InvalidToken)),
+        ]);
+        assert!(matches!(c.verify("t").await, Err(AuthError::Backend(m)) if m == "down"));
+    }
+}
