@@ -23,7 +23,7 @@ Rules (same as ROADMAP.md):
 
 | Topic | Decision |
 |---|---|
-| Hosting | Served by `bridgex-server` itself on the apex host: `https://bridgex.iwillbegoogler.uz/admin`, JSON API under `/admin/api`. The apex is never a tunnel host. nginx unchanged. |
+| Hosting | Served by `bridgex-server` itself on the apex host: `https://bridgex.com/admin`, JSON API under `/admin/api`. The apex is never a tunnel host. nginx unchanged. |
 | State | SQLite: users, tokens (SHA-256 hashes), reserved subdomains, usage rollups, request log (~30 d), append-only audit log, admin sessions. `tokens.toml` stays as bootstrap/fallback. |
 | UI | Embedded static SPA, small, no CDN, self-hosted fonts, Preact (vendored) following `design-system/bridgex-console/`. Assets embedded with `rust-embed`. |
 | Registration | Approval queue: user logs in with GitHub through the existing device-flow provider, lands in `pending`, admin approves and sets quotas. Google added later through the same `Authenticator` trait. |
@@ -611,6 +611,13 @@ admin_users = []                    # GitHub logins; empty + enabled = config er
 github_client_id = ""
 github_client_secret_file = "/opt/bridgex/github_oauth_secret"   # 0600, refused if group/other readable
 github_oauth_base = "https://github.com"   # tests point this at a mock
+google_client_id = ""               # Google group: client id + secret file + admin_emails, all-or-none
+google_client_secret_file = ""
+google_oauth_base = "https://accounts.google.com"   # tests point this at a mock
+admin_emails = []                   # lowercased on load
+local_login = false                 # needs super_admin_password_hash_file (PHC hash, temporary password)
+super_admin_password_hash_file = ""
+local_users = false                 # needs local_login; super admin creates more users
 session_idle_mins = 30
 session_max_hours = 12
 login_per_min = 10
@@ -623,8 +630,8 @@ mode = "allow_list"                 # "allow_list" (today's behavior) | "approva
 default_max_tunnels = 0             # 0 = limits.tunnels_per_user
 ```
 
-Validation: `admin.enabled` requires `[state]`, non-empty `admin_users`, client id and secret
-file; `registration.mode="approval"` requires `[state]` and `github.enabled`; `admin.host` must
+Validation: `admin.enabled` requires `[state]` and at least one sign-in method (GitHub, Google or
+`local_login`, see §17);  `registration.mode="approval"` requires `[state]` and `github.enabled`; `admin.host` must
 not be a subdomain pattern that tunnels could take (must equal `domain` or be outside it).
 `[state]` absent → everything in this plan is off and the server behaves exactly like v0.1.x.
 README config table + `docs/` updated in the phase that adds each key.
@@ -723,7 +730,7 @@ Deploy:
   `server_name` is in the nginx server block; if not, that is the only edit). SSE relies on
   `X-Accel-Buffering: no`.
 - GitHub: create OAuth App (or reuse the device-flow app) with callback
-  `https://bridgex.iwillbegoogler.uz/admin/auth/github/callback` (**manual**).
+  `https://bridgex.com/admin/auth/github/callback` (**manual**).
 
 Rollback:
 1. Console off without downgrade: set `[admin] enabled = false` (and/or `registration.mode =
@@ -914,3 +921,5 @@ Acceptance:
    disk unless the operator opts in with `ip_mode = "full"`. The README documents the trade-off.
 4. **User self-service page: yes, as a later phase (A11)** after the admin console ships: approved users
    see their own tokens (hash prefix, created, last used), usage and quotas, and can revoke tokens.
+
+Multi-method sign-in (added 2026-12-03): the console accepts any of GitHub OAuth, Google OAuth or local login; at least one must be configured when `admin.enabled`. GitHub (`admin_users`, client id, secret file) and Google (`admin_emails`, client id, secret file) are all-or-none groups. `local_login` needs `super_admin_password_hash_file` (a PHC hash of a temporary super-admin password, forced change at first sign-in); `local_users` (needs `local_login`) lets the super admin create more users. Secrets stay in `*_file` paths, never inline. `registration.mode = "approval"` still requires `[github] enabled`.

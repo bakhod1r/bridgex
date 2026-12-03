@@ -5,8 +5,9 @@
 set -euo pipefail
 . /etc/letsencrypt/hetzner-dns.env
 API=https://api.hetzner.cloud/v1
-ZONE=iwillbegoogler.uz
-# CERTBOT_DOMAIN is e.g. bridgex.iwillbegoogler.uz (wildcard arrives without "*.")
+# DNS zone: set ZONE in the env file, else the last two labels of the certificate domain
+ZONE="${ZONE:-$(printf %s "$CERTBOT_DOMAIN" | awk -F. '{print $(NF-1)"."$NF}')}"
+# CERTBOT_DOMAIN is e.g. bridgex.example.org (wildcard arrives without "*.")
 name="_acme-challenge.${CERTBOT_DOMAIN%.$ZONE}"
 auth=(-H "Authorization: Bearer ${HETZNER_TOKEN}" -H "Content-Type: application/json")
 case "${1:-}" in

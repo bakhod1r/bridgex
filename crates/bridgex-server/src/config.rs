@@ -312,6 +312,20 @@ pub struct AdminConfig {
     pub github_client_secret_file: Option<PathBuf>,
     /// GitHub web base URL; tests point it at a mock.
     pub github_oauth_base: String,
+    /// Google OAuth client id (all-or-none with the secret file and `admin_emails`).
+    pub google_client_id: String,
+    /// File holding the Google client secret.
+    pub google_client_secret_file: Option<PathBuf>,
+    /// Google OAuth base URL; tests point it at a mock.
+    pub google_oauth_base: String,
+    /// Google account emails allowed to sign in (lowercased on validation).
+    pub admin_emails: Vec<String>,
+    /// Allow local username/password sign-in (super admin bootstrap).
+    pub local_login: bool,
+    /// File holding a PHC hash of the temporary super-admin password.
+    pub super_admin_password_hash_file: Option<PathBuf>,
+    /// Let the super admin create more local users from the console.
+    pub local_users: bool,
     pub session_idle_mins: u32,
     pub session_max_hours: u32,
     pub login_per_min: u32,
@@ -330,6 +344,13 @@ impl Default for AdminConfig {
             github_client_id: String::new(),
             github_client_secret_file: None,
             github_oauth_base: "https://github.com".to_owned(),
+            google_client_id: String::new(),
+            google_client_secret_file: None,
+            google_oauth_base: "https://accounts.google.com".to_owned(),
+            admin_emails: Vec::new(),
+            local_login: false,
+            super_admin_password_hash_file: None,
+            local_users: false,
             session_idle_mins: 30,
             session_max_hours: 12,
             login_per_min: 10,
@@ -353,6 +374,32 @@ fn valid_github_login(l: &str) -> bool {
     !l.is_empty() && l.len() <= 39 && l.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
 }
 
+/// Sign-in methods enabled for the admin console.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SignInMethods {
+    pub github: bool,
+    pub google: bool,
+    pub local: bool,
+}
+
+fn path_set(p: &Option<PathBuf>) -> bool {
+    p.as_ref().is_some_and(|p| !p.as_os_str().is_empty())
+}
+
+fn valid_email(e: &str) -> bool {
+    match e.split_once('@') {
+        Some((l, d)) => {
+            !l.is_empty()
+                && d.contains('.')
+                && !d.starts_with('.')
+                && !d.ends_with('.')
+                && !d.contains('@')
+                && !e.chars().any(char::is_whitespace)
+        }
+        None => false,
+    }
+}
+
 impl AdminConfig {
     /// Console host after applying the default (the base domain).
     pub fn effective_host<'a>(&'a self, domain: &'a str) -> &'a str {
@@ -360,6 +407,34 @@ impl AdminConfig {
             domain
         } else {
             &self.host
+        }
+    }
+
+    fn github_any(&self) -> bool {
+        !self.admin_users.is_empty()
+            || !self.github_client_id.trim().is_empty()
+            || self.github_client_secret_file.is_some()
+    }
+
+    fn google_any(&self) -> bool {
+        !self.admin_emails.is_empty()
+            || !self.google_client_id.trim().is_empty()
+            || self.google_client_secret_file.is_some()
+    }
+
+    /// Which sign-in methods are configured (valid only after validation).
+    pub fn sign_in_methods(&self) -> SignInMethods {
+        SignInMethods {
+            github: self.github_any(),
+            google: self.google_any(),
+            local: self.local_login,
+        }
+    }
+
+    /// Lowercase `admin_emails` in place; called before validation on load.
+    fn normalize(&mut self) {
+        for e in &mut self.admin_emails {
+            *e = e.trim().to_lowercase();
         }
     }
 
@@ -389,21 +464,50 @@ impl AdminConfig {
         if !has_state {
             return bad("admin.enabled requires a [state] section");
         }
-        if self.admin_users.is_empty() {
-            return bad("admin.enabled requires at least one admin_users entry");
+        let m = self.sign_in_methods();
+        if !(m.github || m.google || m.local) {
+            return bad(
+                "admin.enabled requires at least one sign-in method: github, google or local_login",
+            );
+        }
+        if self.local_users && !self.local_login {
+            return bad("admin.local_users requires local_login = true");
         }
         if !self.admin_users.iter().all(|u| valid_github_login(u)) {
             return bad("admin.admin_users entries must be valid GitHub logins");
         }
-        if self.github_client_id.trim().is_empty() {
-            return bad("admin.enabled requires github_client_id");
+        if self.github_any() {
+            if self.admin_users.is_empty() {
+                return bad("admin github sign-in requires at least one admin_users entry");
+            }
+            if self.github_client_id.trim().is_empty() {
+                return bad("admin github sign-in requires github_client_id");
+            }
+            if !path_set(&self.github_client_secret_file) {
+                return bad("admin github sign-in requires github_client_secret_file");
+            }
         }
-        if self
-            .github_client_secret_file
-            .as_ref()
-            .map_or(true, |p| p.as_os_str().is_empty())
+        if self.google_any() {
+            if self.admin_emails.is_empty() {
+                return bad("admin google sign-in requires at least one admin_emails entry");
+            }
+            if self.google_client_id.trim().is_empty() {
+                return bad("admin google sign-in requires google_client_id");
+            }
+            if !path_set(&self.google_client_secret_file) {
+                return bad("admin google sign-in requires google_client_secret_file");
+            }
+            if !self.admin_emails.iter().all(|e| valid_email(e)) {
+                return bad("admin.admin_emails entries must look like local@domain");
+            }
+        }
+        if self.local_login && !path_set(&self.super_admin_password_hash_file) {
+            return bad("admin.local_login requires super_admin_password_hash_file");
+        }
+        if !(self.google_oauth_base.starts_with("https://")
+            || self.google_oauth_base.starts_with("http://"))
         {
-            return bad("admin.enabled requires github_client_secret_file");
+            return bad("admin.google_oauth_base must be an http(s) URL");
         }
         if !(self.github_oauth_base.starts_with("https://")
             || self.github_oauth_base.starts_with("http://"))
@@ -623,7 +727,8 @@ impl Config {
             path: path.to_owned(),
             source,
         })?;
-        let cfg: Self = toml::from_str(&text)?;
+        let mut cfg: Self = toml::from_str(&text)?;
+        cfg.admin.normalize();
         cfg.validate()?;
         Ok(cfg)
     }
@@ -1238,6 +1343,101 @@ default_max_tunnels = 7
         assert!(err_of(&cfg).contains("requires [github]"));
         cfg.registration.mode = RegistrationMode::AllowList;
         cfg.validate().unwrap();
+    }
+
+    fn admin_cfg(tweak: fn(&mut AdminConfig)) -> Config {
+        let mut cfg = full();
+        cfg.admin.admin_users.clear();
+        cfg.admin.github_client_id.clear();
+        cfg.admin.github_client_secret_file = None;
+        tweak(&mut cfg.admin);
+        cfg
+    }
+
+    fn google(a: &mut AdminConfig) {
+        a.google_client_id = "gid".into();
+        a.google_client_secret_file = Some(PathBuf::from("/s/g"));
+        a.admin_emails = vec!["Bob@Example.com".into()];
+    }
+
+    fn local(a: &mut AdminConfig) {
+        a.local_login = true;
+        a.super_admin_password_hash_file = Some(PathBuf::from("/s/h"));
+    }
+
+    #[test]
+    fn each_sign_in_method_alone_validates() {
+        admin_cfg(google).validate().unwrap();
+        admin_cfg(local).validate().unwrap();
+        full().validate().unwrap();
+        let m = admin_cfg(google).admin.sign_in_methods();
+        assert!(m.google && !m.github && !m.local);
+        let m = admin_cfg(local).admin.sign_in_methods();
+        assert!(m.local && !m.github && !m.google);
+        assert!(full().admin.sign_in_methods().github);
+        admin_cfg(|a| {
+            google(a);
+            local(a);
+            a.local_users = true;
+        })
+        .validate()
+        .unwrap();
+    }
+
+    #[test]
+    fn partial_and_missing_sign_in_groups_fail() {
+        type Tweak = fn(&mut AdminConfig);
+        let cases: [(&str, Tweak); 9] = [
+            ("at least one sign-in method", |_| {}),
+            ("google_client_id", |a| {
+                google(a);
+                a.google_client_id.clear();
+            }),
+            ("google_client_secret_file", |a| {
+                google(a);
+                a.google_client_secret_file = None;
+            }),
+            ("admin_emails", |a| {
+                google(a);
+                a.admin_emails.clear();
+            }),
+            ("local@domain", |a| {
+                google(a);
+                a.admin_emails = vec!["no-at-sign".into()];
+            }),
+            ("local@domain", |a| {
+                google(a);
+                a.admin_emails = vec!["a b@x.com".into()];
+            }),
+            ("super_admin_password_hash_file", |a| {
+                local(a);
+                a.super_admin_password_hash_file = Some(PathBuf::new());
+            }),
+            ("local_users requires local_login", |a| {
+                google(a);
+                a.local_users = true;
+            }),
+            ("github_client_id", |a| a.admin_users = vec!["alice".into()]),
+        ];
+        for (what, tweak) in cases {
+            let cfg = admin_cfg(tweak);
+            assert!(err_of(&cfg).contains(what), "{what}: {}", err_of(&cfg));
+        }
+    }
+
+    #[test]
+    fn admin_emails_lowercased_on_load_and_unknown_key_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("c.toml");
+        let body = "domain = \"x.dev\"\ntokens_file = \"t\"\n[state]\ndir = \"/d\"\n[admin]\nenabled = true\ngoogle_client_id = \"g\"\ngoogle_client_secret_file = \"/s\"\nadmin_emails = [\"Bob@Example.COM\"]\n";
+        std::fs::write(&p, body).unwrap();
+        let cfg = Config::load(&p).unwrap();
+        assert_eq!(cfg.admin.admin_emails, ["bob@example.com"]);
+        std::fs::write(&p, format!("{body}google_secret = \"x\"\n")).unwrap();
+        assert!(matches!(
+            Config::load(&p).unwrap_err(),
+            ConfigError::Parse(_)
+        ));
     }
 
     #[test]

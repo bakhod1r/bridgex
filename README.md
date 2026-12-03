@@ -39,6 +39,8 @@ requests, traffic and rate limits, statistics, an audit log and a setup checker.
 The screenshots below come from the design mock in [`console-mock/`](console-mock) (simulated data);
 the real console is built in phases, see [`ADMIN_PLAN.md`](ADMIN_PLAN.md).
 
+![Admin console tour: sign-in, first-login password, overview, tunnel pause, users, roles and limits, tokens, statistics, setup checks](docs/assets/console-tour.gif)
+
 | | |
 |---|---|
 | ![Sign in with GitHub or Google](docs/assets/screenshots/login.png) | ![Overview with KPIs, traffic and status codes](docs/assets/screenshots/overview.png) |
@@ -244,7 +246,7 @@ Control frames are a `u32` big-endian length plus JSON (max 64 KiB); everything 
 | `[state]` | unset (console off) | `dir` (SQLite at `<dir>/bridgex.db`), `event_queue` 8192, `writer_batch` 500, `writer_flush_ms` 1000 |
 | `[retention]` | see right | `request_log_days` 30, `request_log_max_rows` 5000000, `minute_rollup_days` 7, `hour_rollup_days` 400, `tunnel_history_days` 90 (audit log is never pruned automatically) |
 | `[request_log]` | `enabled = true` | `ip_mode` `"truncated"` (default: IPv4 /24, IPv6 /48 stored) or `"full"`; `log_paths` true; `sample_rate` 1.0 (rollups are never sampled) |
-| `[admin]` | `enabled = false` | `host` (default `domain`), `admin_users` (GitHub logins), `github_client_id`, `github_client_secret_file` (second GitHub OAuth app, web login only), `github_oauth_base`, `session_idle_mins` 30, `session_max_hours` 12, `login_per_min` 10, `sse_max_clients` 32, `sse_tick_secs` 2, `dev_insecure_http` false. Enabling needs `[state]`, a non-empty `admin_users`, client id and secret file |
+| `[admin]` | `enabled = false` | `host` (default `domain`), `admin_users` (GitHub logins), `github_client_id`, `github_client_secret_file` (second GitHub OAuth app, web login only), `github_oauth_base`, `google_client_id`, `google_client_secret_file`, `google_oauth_base` (`https://accounts.google.com`), `admin_emails` (Google accounts, lowercased), `local_login` false, `super_admin_password_hash_file` (PHC hash of the temporary super-admin password; changed at first sign-in), `local_users` false (super admin may create users; needs `local_login`), `session_idle_mins` 30, `session_max_hours` 12, `login_per_min` 10, `sse_max_clients` 32, `sse_tick_secs` 2, `dev_insecure_http` false. Enabling needs `[state]` and at least one sign-in method: GitHub (`admin_users` + client id + secret file), Google (`admin_emails` + client id + secret file) or `local_login` (+ hash file); each group is all-or-none |
 | `[registration]` | `mode = "allow_list"` | `mode` `"allow_list"` (current behavior) or `"approval"` (needs `[state]` and `[github]`); `default_max_tunnels` (0 = `limits.tunnels_per_user`) |
 
 The admin console is planned in [ADMIN_PLAN.md](ADMIN_PLAN.md). These keys are accepted and

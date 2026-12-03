@@ -3,3 +3,7 @@
 .*.local
 .*.local.pub
 BridgeX Tunnel Network Logo.png
+
+# scratch review screenshots
+docs/assets/screenshots/_review-*.png
+docs/assets/screenshots/_gif-*.png

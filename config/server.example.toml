@@ -51,5 +51,12 @@ shutdown_grace_secs = 30
 # admin_users = ["alice"]         # GitHub logins; second OAuth app, web login only
 # github_client_id = "..."
 # github_client_secret_file = "/opt/bridgex/github_oauth_secret"
+# # At least one sign-in method (github, google or local_login) is required; groups are all-or-none.
+# google_client_id = "..."
+# google_client_secret_file = "/opt/bridgex/google_oauth_secret"
+# admin_emails = ["alice@example.com"]
+# local_login = true              # temporary super-admin password, changed at first sign-in
+# super_admin_password_hash_file = "/opt/bridgex/super_admin.phc"
+# local_users = false             # super admin may create more users; needs local_login
 # [registration]
 # mode = "allow_list"             # "approval" needs [state] and [github]
