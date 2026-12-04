@@ -121,6 +121,7 @@ fn opts(base: &str) -> GithubOptions {
         negative_ttl: Duration::from_secs(60),
         request_timeout: Duration::from_secs(2),
         max_cache_entries: 100,
+        outbound_per_min: 0,
     }
 }
 
@@ -530,4 +531,62 @@ async fn unreachable_github_is_backend_failure_without_leaking_token() {
     let err = auth.verify("github:supersecret").await.unwrap_err();
     assert!(matches!(&err, AuthError::Backend(_)), "{err:?}");
     assert!(!err.to_string().contains("supersecret"), "{err}");
+}
+
+#[tokio::test]
+async fn reload_lists_applies_new_allow_list_and_drops_cached_verdicts() {
+    let mock = spawn_mock(standard_handler()).await;
+    let mut cfg = bridgex_server::config::GithubConfig {
+        enabled: true,
+        allowed_users: vec!["alice".into()],
+        api_base: mock.base.clone(),
+        ..Default::default()
+    };
+    let auth = GithubAuth::from_config(&cfg).unwrap();
+    assert_eq!(
+        auth.verify("github:tok-alice").await.unwrap().as_str(),
+        "github:alice"
+    );
+    cfg.allowed_users = vec!["someone-else".into()];
+    auth.reload_lists(&cfg);
+    // The cached positive verdict is gone and the new list denies alice.
+    assert!(matches!(
+        auth.verify("github:tok-alice").await,
+        Err(AuthError::InvalidToken)
+    ));
+}
+
+#[tokio::test]
+async fn reload_github_lists_reads_the_config_file() {
+    let mock = spawn_mock(standard_handler()).await;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("server.toml");
+    let write = |users: &str| {
+        std::fs::write(
+            &path,
+            format!(
+                "domain = \"x.test\"\ntokens_file = \"t.toml\"\ncontrol_addr = \"127.0.0.1:4321\"\n\
+                 [github]\nenabled = true\nallowed_users = [{users}]\napi_base = \"{}\"\n",
+                mock.base
+            ),
+        )
+        .unwrap();
+    };
+    write("\"alice\"");
+    let cfg = bridgex_server::Config::load(&path).unwrap();
+    let auth = GithubAuth::from_config(&cfg.github).unwrap();
+    assert!(auth.verify("github:tok-alice").await.is_ok());
+    write("\"bob\"");
+    bridgex_server::reload_github_lists(&auth, &path)
+        .await
+        .unwrap();
+    assert!(matches!(
+        auth.verify("github:tok-alice").await,
+        Err(AuthError::InvalidToken)
+    ));
+    // A broken file keeps the current lists.
+    std::fs::write(&path, "not toml [").unwrap();
+    assert!(bridgex_server::reload_github_lists(&auth, &path)
+        .await
+        .is_err());
 }

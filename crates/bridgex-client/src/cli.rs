@@ -25,6 +25,10 @@ pub struct Cli {
     /// Auth token (overrides the config file).
     #[arg(long, global = true, env = "BRIDGEX_TOKEN", hide_env_values = true)]
     pub token: Option<String>,
+    /// Read the auth token from stdin (trimmed) instead of `--token` or an argument. Keeps it
+    /// out of shell history and `ps`; also works for `auth`.
+    #[arg(long, global = true, conflicts_with = "token")]
+    pub token_stdin: bool,
     /// Config file path (default: the platform config dir).
     #[arg(long, global = true, env = "BRIDGEX_CONFIG")]
     pub config: Option<PathBuf>,
@@ -55,11 +59,12 @@ pub struct Cli {
 pub enum Command {
     /// Save an auth token to the config file (or log in with GitHub via `--github`).
     Auth {
-        /// Token issued by the server operator.
+        /// Token issued by the server operator. Deprecated: it lands in shell history and
+        /// `ps`; prefer `--token-stdin`.
         #[arg(
             value_name = "TOKEN",
-            required_unless_present = "github",
-            conflicts_with = "github"
+            required_unless_present_any = ["github", "token_stdin"],
+            conflicts_with_all = ["github", "token_stdin"]
         )]
         value: Option<String>,
         /// Log in with GitHub's device flow instead of a server-issued token.
@@ -99,6 +104,19 @@ pub struct LocalArgs {
     /// Local interface the service listens on.
     #[arg(long, default_value = "127.0.0.1")]
     pub local_host: String,
+}
+
+/// Read a token from `reader` (normally stdin): up to 8 KiB, trimmed.
+pub fn read_token_from(reader: impl std::io::Read) -> Result<String, ConfigError> {
+    let mut buf = String::new();
+    // A token is short; cap the read so a wrong pipe cannot fill memory.
+    std::io::Read::read_to_string(&mut std::io::Read::take(reader, 8192), &mut buf)
+        .map_err(|_| ConfigError::MissingToken)?;
+    let t = buf.trim();
+    if t.is_empty() {
+        return Err(ConfigError::MissingToken);
+    }
+    Ok(t.to_owned())
 }
 
 impl Cli {
@@ -259,6 +277,25 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn token_stdin_flag_parses_and_conflicts() {
+        assert!(parse(&["--token-stdin", "http", "1"]).token_stdin);
+        let cli = parse(&["auth", "--token-stdin"]);
+        assert!(cli.token_stdin);
+        assert!(matches!(cli.command, Command::Auth { value: None, .. }));
+        assert!(Cli::try_parse_from(["bridgex", "auth", "tok", "--token-stdin"]).is_err());
+        assert!(
+            Cli::try_parse_from(["bridgex", "--token", "a", "--token-stdin", "http", "1"]).is_err()
+        );
+    }
+
+    #[test]
+    fn read_token_trims_and_rejects_empty() {
+        assert_eq!(read_token_from(&b"  tok123\r\n"[..]).unwrap(), "tok123");
+        assert!(read_token_from(&b" \n"[..]).is_err());
+        assert!(read_token_from(&b""[..]).is_err());
     }
 
     #[test]

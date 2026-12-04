@@ -3,7 +3,7 @@
 use std::process::ExitCode;
 
 use anyhow::Context;
-use bridgex_client::cli::{Cli, Command, LogFormat};
+use bridgex_client::cli::{read_token_from, Cli, Command, LogFormat};
 use bridgex_client::config::ConfigFile;
 use bridgex_client::device_flow::{self, DeviceFlowConfig};
 use bridgex_client::{ClientError, TunnelInfo};
@@ -52,7 +52,15 @@ fn banner(info: &TunnelInfo, local: &str) {
 }
 
 /// Run the parsed command. `shutdown` is cancelled by the signal handler (or a test).
-async fn run(cli: Cli, shutdown: CancellationToken) -> anyhow::Result<ExitCode> {
+async fn run(mut cli: Cli, shutdown: CancellationToken) -> anyhow::Result<ExitCode> {
+    let stdin_token = if cli.token_stdin {
+        Some(read_token_from(std::io::stdin().lock()).context("--token-stdin: no token on stdin")?)
+    } else {
+        None
+    };
+    if stdin_token.is_some() {
+        cli.token.clone_from(&stdin_token);
+    }
     let path = cli.config_path()?;
     let file = ConfigFile::load(&path)?;
 
@@ -83,7 +91,7 @@ async fn run(cli: Cli, shutdown: CancellationToken) -> anyhow::Result<ExitCode> 
             };
             secret.expose().to_owned()
         } else {
-            value.clone().context("missing token")?
+            value.clone().or(stdin_token).context("missing token")?
         };
         file.token = Some(token);
         if let Some(server) = &cli.server {
@@ -161,7 +169,7 @@ mod tests {
 
     use super::*;
 
-    const TOKEN: &str = "secret";
+    const TOKEN: &str = "test-token-not-secret";
 
     fn cli(args: &[&str]) -> Cli {
         Cli::try_parse_from(std::iter::once("bridgex").chain(args.iter().copied())).unwrap()

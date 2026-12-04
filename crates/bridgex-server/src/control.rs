@@ -16,6 +16,8 @@ use tokio_util::sync::CancellationToken;
 
 use crate::auth::AuthError;
 use crate::registry::{HostRequest, Listeners, Registration, RegistryError, TunnelGuard};
+use crate::reqlog::persisted_ip;
+use crate::store::writer::{Event, TunnelClosedEvent, TunnelOpenedEvent};
 use crate::tls::PublicStream;
 use crate::{data, public_tcp, Shared};
 
@@ -65,9 +67,25 @@ impl From<RegistryError> for ControlError {
 
 /// How the tunnel loop ended, for logging.
 enum Exit {
+    Kicked,
     Closed,
     Shutdown,
     Dead,
+}
+
+fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
+}
+
+fn emit_last_seen(sh: &Shared, tunnel: &crate::tunnel::Tunnel) {
+    if let Some(ev) = &sh.events {
+        ev.emit(Event::LastSeen {
+            user_key: Arc::from(tunnel.user.as_str()),
+            ts: now_ms(),
+        });
+    }
 }
 
 /// Tell an over-limit peer why, best effort, then hang up.
@@ -121,7 +139,7 @@ async fn run(stream: PublicStream, peer: SocketAddr, sh: &Arc<Shared>) -> Result
 
     let negotiated = tokio::select! {
         () = sh.shutdown.cancelled() => return Ok(()),
-        r = negotiate(&mut rd, &mut wr, sh, tx.clone()) => r,
+        r = negotiate(&mut rd, &mut wr, sh, tx.clone(), peer.ip()) => r,
     };
     let (guard, listeners) = match negotiated {
         Ok(v) => v,
@@ -156,6 +174,21 @@ async fn run(stream: PublicStream, peer: SocketAddr, sh: &Arc<Shared>) -> Result
     )
     .await?;
     tracing::info!(%peer, user = %tunnel.user, host = %tunnel.hostname, "tunnel opened");
+    if let Some(ev) = &sh.events {
+        ev.emit(Event::TunnelOpened(TunnelOpenedEvent {
+            tunnel_id: tunnel.id.clone(),
+            user_key: tunnel.user.to_string(),
+            hostname: tunnel.hostname.clone(),
+            protocol: match tunnel.protocol {
+                Protocol::Http => "http",
+                Protocol::Tcp => "tcp",
+            }
+            .to_owned(),
+            client_ip: persisted_ip(sh, tunnel.control_ip),
+            opened_at: tunnel.opened_at,
+        }));
+        emit_last_seen(sh, &tunnel);
+    }
 
     let Listeners {
         data: data_listener,
@@ -176,13 +209,33 @@ async fn run(stream: PublicStream, peer: SocketAddr, sh: &Arc<Shared>) -> Result
     let writer = sh.tracker.spawn(writer(wr, rx, tunnel.closed.clone()));
 
     let (exit, result) = tunnel_loop(&mut rd, &tx, guard.tunnel(), sh).await;
-    match exit {
+    match &exit {
         Exit::Shutdown => tracing::info!(host = %tunnel.hostname, "tunnel closed by shutdown"),
-        Exit::Closed | Exit::Dead => tracing::info!(host = %tunnel.hostname, "tunnel closed"),
+        Exit::Closed | Exit::Dead | Exit::Kicked => {
+            tracing::info!(host = %tunnel.hostname, "tunnel closed");
+        }
     }
     // Registry entries, port, user slot and splices go away here, on every exit path.
     drop(guard);
     let _ = timeout(FLUSH_TIMEOUT * 3, writer).await;
+    if let Some(ev) = &sh.events {
+        let n = std::sync::atomic::Ordering::Relaxed;
+        ev.emit(Event::TunnelClosed(TunnelClosedEvent {
+            tunnel_id: tunnel.id.clone(),
+            closed_at: now_ms(),
+            reason: match exit {
+                Exit::Closed => "client",
+                Exit::Shutdown => "shutdown",
+                Exit::Dead => "dead",
+                Exit::Kicked => "kicked",
+            }
+            .to_owned(),
+            conns: tunnel.stats.conns.load(n),
+            bytes_in: tunnel.stats.bytes_in.load(n),
+            bytes_out: tunnel.stats.bytes_out.load(n),
+        }));
+        emit_last_seen(sh, &tunnel);
+    }
     result
 }
 
@@ -191,6 +244,7 @@ async fn negotiate(
     wr: &mut Wr,
     sh: &Arc<Shared>,
     control_tx: mpsc::Sender<ServerMsg>,
+    control_ip: std::net::IpAddr,
 ) -> Result<(TunnelGuard, Listeners), ControlError> {
     match read_msg(rd, "hello").await? {
         ClientMsg::Hello { version, .. } if version == PROTOCOL_VERSION => {}
@@ -233,10 +287,17 @@ async fn negotiate(
         }
     };
 
-    let user = sh.auth.verify(&token).await.map_err(|e| match e {
+    let verdict = crate::gate::PEER_IP
+        .scope(control_ip, sh.auth.verify(&token))
+        .await;
+    let user = verdict.map_err(|e| match e {
         AuthError::InvalidToken => {
             sh.metrics.auth_failure();
             ControlError::rejected(ErrorCode::Unauthorized, "invalid token")
+        }
+        AuthError::Denied(m) => {
+            sh.metrics.auth_failure();
+            ControlError::rejected(ErrorCode::Unauthorized, m)
         }
         AuthError::Backend(m) => {
             tracing::error!(error = %m, "auth backend failure");
@@ -255,11 +316,18 @@ async fn negotiate(
         (None, Some(s)) => HostRequest::Subdomain(s),
         (None, None) => HostRequest::Random,
     };
+    let limits = sh
+        .access
+        .as_ref()
+        .map(|a| a.limits_for(&user))
+        .unwrap_or_default();
     Ok(sh.registry.register(Registration {
         user,
+        limits,
         protocol,
         host,
         control_tx,
+        control_ip,
         parent: &sh.shutdown,
     })?)
 }
@@ -315,11 +383,15 @@ async fn tunnel_loop(
                 drain(tunnel, limits.shutdown_grace(), limits.conns_per_tunnel).await;
                 return (Exit::Shutdown, Ok(()));
             }
-            () = tunnel.closed.cancelled() => return (Exit::Dead, Err(ControlError::Closed)),
+            () = tunnel.closed.cancelled() => {
+                let exit = if tunnel.kick_reason.get().is_some() { Exit::Kicked } else { Exit::Dead };
+                return (exit, Err(ControlError::Closed));
+            }
             _ = ticker.tick() => {
                 if last_seen.elapsed() > deadline {
                     return (Exit::Dead, Err(ControlError::HeartbeatTimeout));
                 }
+                emit_last_seen(sh, tunnel);
                 nonce += 1;
                 if tx.try_send(ServerMsg::Ping { nonce }).is_err() {
                     return (Exit::Dead, Err(ControlError::QueueFull));

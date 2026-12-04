@@ -14,6 +14,8 @@ Restart=always
 RestartSec=2
 LimitNOFILE=65536
 TimeoutStopSec=40
+UMask=0077
+StateDirectory=bridgex
 
 # Hardening: the server only needs to bind sockets and read its config and TLS files.
 NoNewPrivileges=yes
@@ -29,6 +31,10 @@ ProtectKernelLogs=yes
 ProtectControlGroups=yes
 ProtectClock=yes
 ProtectHostname=yes
+ProtectProc=invisible
+ProcSubset=pid
+PrivateUsers=yes
+RemoveIPC=yes
 RestrictNamespaces=yes
 RestrictRealtime=yes
 RestrictSUIDSGID=yes

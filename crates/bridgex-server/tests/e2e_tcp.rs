@@ -61,7 +61,7 @@ async fn one_mebibyte_echo_is_byte_identical() {
 
 #[tokio::test]
 async fn twenty_concurrent_connections() {
-    let srv = spawn_server(|_| {}).await;
+    let srv = spawn_server(|c| c.limits.conns_per_ip_per_tunnel = 0).await;
     let echo = spawn_echo().await;
     let (c, o) = open_tcp(srv.control, TOKEN).await.unwrap();
     let addr = public(&o);

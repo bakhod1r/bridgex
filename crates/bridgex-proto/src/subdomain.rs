@@ -17,6 +17,25 @@ pub const RESERVED: &[&str] = &[
     "bridgex",
     "root",
     "localhost",
+    "mta-sts",
+    "autodiscover",
+    "autoconfig",
+    "wpad",
+    "isatap",
+    "smtp",
+    "imap",
+    "pop",
+    "webmail",
+    "login",
+    "auth",
+    "sso",
+    "oauth",
+    "console",
+    "inspect",
+    "smoke",
+    "cdn",
+    "static",
+    "assets",
 ];
 
 const MIN_LEN: usize = 3;
@@ -157,6 +176,14 @@ mod tests {
         ];
         for (s, want) in bad {
             assert_eq!(validate_subdomain(s).as_ref(), Err(want), "{s}");
+        }
+    }
+
+    #[test]
+    fn security_sensitive_names_reserved() {
+        for n in "mta-sts autodiscover autoconfig wpad isatap smtp imap pop webmail login auth sso oauth console inspect smoke cdn static assets".split_whitespace() {
+            assert!(RESERVED.contains(&n), "{n}");
+            assert_eq!(validate_subdomain(n), Err(SubdomainError::Reserved(n.into())), "{n}");
         }
     }
 

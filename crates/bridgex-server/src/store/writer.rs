@@ -12,11 +12,11 @@ use prometheus::IntCounter;
 use rusqlite::{params, Connection};
 use tokio::sync::broadcast;
 
-use super::audit::{self, AuditEntry};
+use super::audit::{self, AuditEntry, AuditKey};
 use super::retention;
 use super::rollup::{self, Hist, Rollups, BUCKETS};
 use super::{Store, StoreError};
-use crate::config::{RetentionConfig, StateConfig};
+use crate::config::{IpMode, RequestLogConfig, RetentionConfig, StateConfig};
 
 /// Milliseconds since the Unix epoch; injectable for tests.
 pub type Clock = Arc<dyn Fn() -> i64 + Send + Sync>;
@@ -174,6 +174,49 @@ pub struct WriterConfig {
     /// Rows per retention `DELETE`.
     pub prune_chunk: u32,
     pub rollup_key_cap: usize,
+    /// Audit chain HMAC key; `None` keeps the unkeyed chain.
+    pub audit_key: Option<AuditKey>,
+    /// `request_log.enabled`: false keeps rollups only.
+    pub log_rows: bool,
+    /// `request_log.sample_rate`: fraction of requests that get a row (never affects rollups).
+    pub sample_rate: f64,
+    /// Applied to addresses the writer itself persists.
+    pub ip_mode: IpMode,
+}
+
+/// Deterministic row sampler: an error accumulator, so rate 0 and 1 are exact and 0.25 keeps
+/// exactly every fourth request.
+#[derive(Debug)]
+pub struct RowSampler {
+    enabled: bool,
+    rate: f64,
+    acc: f64,
+}
+
+impl RowSampler {
+    pub fn new(enabled: bool, rate: f64) -> Self {
+        Self {
+            enabled,
+            rate,
+            acc: 0.0,
+        }
+    }
+
+    /// Whether the next request gets a `request_log` row.
+    pub fn take(&mut self) -> bool {
+        if !self.enabled || self.rate <= 0.0 {
+            return false;
+        }
+        if self.rate >= 1.0 {
+            return true;
+        }
+        self.acc += self.rate;
+        if self.acc >= 1.0 - 1e-9 {
+            self.acc -= 1.0;
+            return true;
+        }
+        false
+    }
 }
 
 impl WriterConfig {
@@ -188,7 +231,27 @@ impl WriterConfig {
             retention: retention.clone(),
             prune_chunk: 5000,
             rollup_key_cap: ROLLUP_KEY_CAP,
+            audit_key: None,
+            log_rows: true,
+            sample_rate: 1.0,
+            ip_mode: IpMode::Truncated,
         }
+    }
+
+    /// Applies `[request_log]` (row logging, sampling, address mode).
+    #[must_use]
+    pub fn with_request_log(mut self, rl: &RequestLogConfig) -> Self {
+        self.log_rows = rl.enabled;
+        self.sample_rate = rl.sample_rate;
+        self.ip_mode = rl.ip_mode;
+        self
+    }
+
+    /// Sets the audit chain key (see [`AuditKey::from_config`]).
+    #[must_use]
+    pub fn with_audit_key(mut self, key: Option<AuditKey>) -> Self {
+        self.audit_key = key;
+        self
     }
 }
 
@@ -241,10 +304,13 @@ pub fn spawn(
     clock: Clock,
 ) -> Result<(EventSink, WriterHandle), StoreError> {
     let conn = store.writer_connection()?;
+    audit::introduce_key(&conn, cfg.audit_key.as_ref())?;
+    let last_anchor = audit::read_anchor(&conn)?.map_or(0, |(id, _)| id);
     let (tx, rx) = mpsc::sync_channel(cfg.queue.max(1));
     let (live, _) = broadcast::channel(BROADCAST_CAP);
     let stop = Arc::new(AtomicBool::new(false));
     let stats = Arc::new(WriterStats::default());
+    let sampler = RowSampler::new(cfg.log_rows, cfg.sample_rate);
     let mut w = Writer {
         conn,
         rollups: Rollups::new(cfg.rollup_key_cap),
@@ -255,6 +321,8 @@ pub fn spawn(
         active: 0,
         last_rollup_flush: Instant::now(),
         last_prune: Instant::now(),
+        last_anchor,
+        sampler,
     };
     let thread_stop = Arc::clone(&stop);
     let join = std::thread::Builder::new()
@@ -285,6 +353,9 @@ struct Writer {
     active: u64,
     last_rollup_flush: Instant,
     last_prune: Instant,
+    /// Audit anchor id last written to the log.
+    last_anchor: i64,
+    sampler: RowSampler,
 }
 
 const POLL: Duration = Duration::from_millis(50);
@@ -362,6 +433,18 @@ impl Writer {
         }
     }
 
+    /// Logs the audit chain head when it moved, for shipping to an external log.
+    fn log_anchor(&mut self) {
+        match audit::read_anchor(&self.conn) {
+            Ok(Some((id, hash))) if id != self.last_anchor => {
+                self.last_anchor = id;
+                tracing::info!(target: "audit_anchor", "{}", audit::anchor_log_line(id, &hash));
+            }
+            Ok(_) => {}
+            Err(e) => tracing::warn!(error = %e, "store: audit anchor read failed"),
+        }
+    }
+
     /// Applies `batch` (and due rollups) in one transaction. Errors are logged, never fatal.
     fn commit(&mut self, batch: Vec<Event>, force_rollups: bool) {
         let rollups_due = !self.rollups.is_empty()
@@ -379,7 +462,15 @@ impl Writer {
                 .conn
                 .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
             for e in batch {
-                if let Err(err) = apply(&tx, &mut self.rollups, &mut self.active, &mut tick, e) {
+                if let Err(err) = apply(
+                    &tx,
+                    (self.cfg.audit_key.as_ref(), self.cfg.ip_mode),
+                    &mut self.sampler,
+                    &mut self.rollups,
+                    &mut self.active,
+                    &mut tick,
+                    e,
+                ) {
                     tracing::warn!(error = %err, "store: event dropped");
                 }
             }
@@ -396,6 +487,7 @@ impl Writer {
                 if rollups_due {
                     self.last_rollup_flush = Instant::now();
                 }
+                self.log_anchor();
                 if n > 0 {
                     tick.active_tunnels = self.active;
                     // No subscribers is not an error.
@@ -413,6 +505,8 @@ fn split_user_key(key: &str) -> (&str, &str) {
 
 fn apply(
     conn: &Connection,
+    (audit_key, ip_mode): (Option<&AuditKey>, IpMode),
+    sampler: &mut RowSampler,
     rollups: &mut Rollups,
     active: &mut u64,
     tick: &mut LiveTick,
@@ -420,7 +514,8 @@ fn apply(
 ) -> Result<(), StoreError> {
     match e {
         Event::Request(r) => {
-            conn.prepare_cached(
+            if sampler.take() {
+                conn.prepare_cached(
                 "INSERT INTO request_log (ts, kind, user_key, tunnel_id, host, client_ip, method, \
                  path, status, outcome, bytes_in, bytes_out, ttfb_ms, duration_ms, user_agent) \
                  VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15)",
@@ -442,6 +537,7 @@ fn apply(
                 r.duration_ms,
                 r.user_agent,
             ])?;
+            }
             let latency = r.ttfb_ms.unwrap_or(r.duration_ms);
             rollups.record(
                 r.ts_ms,
@@ -543,7 +639,7 @@ fn apply(
                 ])?;
             if inserted == 1 {
                 let target = format!("user:{user_key}");
-                let ip = ip.to_string();
+                let ip = super::truncate_ip(ip, ip_mode);
                 let action = if auto_approve {
                     "registration.auto_approved"
                 } else {
@@ -551,13 +647,14 @@ fn apply(
                 };
                 audit::append(
                     conn,
+                    audit_key,
                     ts,
                     &AuditEntry {
                         actor: "system",
                         action,
                         target: Some(&target),
                         details: &serde_json::json!({}),
-                        ip: Some(&ip),
+                        ip: ip.as_deref(),
                     },
                 )?;
             }
@@ -582,6 +679,10 @@ mod tests {
             retention: RetentionConfig::default(),
             prune_chunk: 5000,
             rollup_key_cap: 100,
+            audit_key: None,
+            log_rows: true,
+            sample_rate: 1.0,
+            ip_mode: IpMode::Full,
         }
     }
 
@@ -736,7 +837,7 @@ mod tests {
             .unwrap();
         assert_eq!((src.as_str(), seen), ("file", 42));
         assert_eq!(one(&conn, "SELECT COUNT(*) FROM audit_log"), 3);
-        assert!(verify_chain(&conn).unwrap().ok());
+        assert!(verify_chain(&conn, None).unwrap().ok());
         let mut last = 99;
         while let Ok(t) = rx.try_recv() {
             last = t.active_tunnels;
@@ -840,6 +941,19 @@ mod tests {
         let c = WriterConfig::new(&st, &RetentionConfig::default());
         assert_eq!((c.queue, c.batch), (8192, 500));
         assert_eq!(c.flush, Duration::from_millis(1000));
+    }
+
+    #[test]
+    fn row_sampler_is_exact_and_deterministic() {
+        let count = |enabled, rate| {
+            let mut s = RowSampler::new(enabled, rate);
+            (0..1000).filter(|_| s.take()).count()
+        };
+        assert_eq!(count(true, 0.0), 0);
+        assert_eq!(count(true, 1.0), 1000);
+        assert_eq!(count(true, 0.25), 250);
+        assert_eq!(count(true, 0.1), 100);
+        assert_eq!(count(false, 1.0), 0);
     }
 
     #[test]

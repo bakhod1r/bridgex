@@ -29,8 +29,12 @@ pub enum TokenFileError {
     Parse(#[from] toml::de::Error),
     #[error("user {user:?}: token_sha256 must be 64 hex characters")]
     BadHash { user: String },
+    #[error("user {user:?}: token_sha256 is the hash of the well-known example token \"secret\"; generate a new token (openssl rand -hex 24) and hash it with shasum -a 256")]
+    ExampleToken { user: String },
     #[error("a user entry has an empty id")]
     EmptyUser,
+    #[error("user id {user:?} must not contain ':' (reserved for provider:subject identities)")]
+    ColonInUser { user: String },
     #[error("duplicate user id {user:?}")]
     DuplicateUser { user: String },
     #[error("users {first:?} and {second:?} share the same token_sha256")]
@@ -53,6 +57,12 @@ struct Entry {
     admin: bool,
 }
 
+/// True when group or others have any access (`mode & 0o077 != 0`).
+#[cfg(unix)]
+fn mode_is_loose(mode: u32) -> bool {
+    mode & 0o077 != 0
+}
+
 /// `[[user]] id = "alice" token_sha256 = "<hex>"` file backed authenticator (immutable set).
 #[derive(Debug)]
 pub struct TokenFileAuth {
@@ -71,6 +81,11 @@ impl TokenFileAuth {
             if id.is_empty() {
                 return Err(TokenFileError::EmptyUser);
             }
+            if id.contains(':') {
+                return Err(TokenFileError::ColonInUser {
+                    user: id.to_owned(),
+                });
+            }
             if !ids.insert(id.to_owned()) {
                 return Err(TokenFileError::DuplicateUser {
                     user: id.to_owned(),
@@ -79,6 +94,11 @@ impl TokenFileAuth {
             let mut hash = [0u8; 32];
             if hex::decode_to_slice(e.token_sha256.trim(), &mut hash).is_err() {
                 return Err(TokenFileError::BadHash {
+                    user: id.to_owned(),
+                });
+            }
+            if hash == Sha256::digest(b"secret").as_slice() {
+                return Err(TokenFileError::ExampleToken {
                     user: id.to_owned(),
                 });
             }
@@ -114,6 +134,13 @@ impl TokenFileAuth {
                     path: path.to_owned(),
                     mode,
                 });
+            }
+            if mode_is_loose(mode) {
+                tracing::warn!(
+                    path = %path.display(),
+                    mode = format!("{mode:o}"),
+                    "token file is group/world readable; chmod 600 it"
+                );
             }
         }
         if meta.len() > MAX_FILE_BYTES {
@@ -268,13 +295,13 @@ mod tests {
     }
 
     fn auth() -> TokenFileAuth {
-        TokenFileAuth::from_toml_str(&entry("alice", "secret")).unwrap()
+        TokenFileAuth::from_toml_str(&entry("alice", "test-token")).unwrap()
     }
 
     #[tokio::test]
     async fn verifies_known_and_rejects_unknown() {
         let a = auth();
-        assert_eq!(a.verify("secret").await.unwrap().as_str(), "alice");
+        assert_eq!(a.verify("test-token").await.unwrap().as_str(), "alice");
         assert!(matches!(
             a.verify("nope").await,
             Err(AuthError::InvalidToken)
@@ -303,6 +330,10 @@ mod tests {
             Err(TokenFileError::DuplicateToken { .. })
         ));
         assert!(matches!(
+            TokenFileAuth::from_toml_str(&entry("github:alice", "x")),
+            Err(TokenFileError::ColonInUser { .. })
+        ));
+        assert!(matches!(
             TokenFileAuth::from_toml_str(&entry("  ", "x")),
             Err(TokenFileError::EmptyUser)
         ));
@@ -324,6 +355,39 @@ mod tests {
             Err(TokenFileError::Permissions { .. })
         ));
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(TokenFileAuth::from_file(&path).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn placeholder_hash_is_bad_hash() {
+        let err = TokenFileAuth::from_toml_str(
+            "[[user]]\nid=\"a\"\ntoken_sha256=\"REPLACE_WITH_SHA256_OF_YOUR_TOKEN\"",
+        )
+        .unwrap_err();
+        assert!(matches!(err, TokenFileError::BadHash { .. }));
+    }
+
+    #[test]
+    fn example_secret_hash_refused() {
+        let err = TokenFileAuth::from_toml_str(&entry("alice", "secret")).unwrap_err();
+        assert!(matches!(err, TokenFileError::ExampleToken { .. }));
+        let msg = err.to_string();
+        assert!(
+            msg.contains("alice") && msg.contains("generate a new token"),
+            "{msg}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn group_readable_file_loads_but_is_loose() {
+        use std::os::unix::fs::PermissionsExt;
+        assert!(mode_is_loose(0o644));
+        assert!(!mode_is_loose(0o600));
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("tokens.toml");
+        std::fs::write(&path, entry("a", "x")).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
         assert_eq!(TokenFileAuth::from_file(&path).unwrap().len(), 1);
     }
 

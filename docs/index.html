@@ -4,13 +4,13 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>bridgex: self-hosted tunnels in Rust</title>
-<meta name="description" content="Expose local HTTP and TCP services on your own domain. TLS everywhere, one static binary, no database.">
+<meta name="description" content="Expose local HTTP and TCP services on your own domain. TLS everywhere, one static binary, no external database.">
 <meta name="color-scheme" content="light dark">
 <link rel="icon" type="image/png" href="assets/favicon.png">
 <link rel="apple-touch-icon" href="assets/apple-touch-icon.png">
 <meta property="og:type" content="website">
 <meta property="og:title" content="bridgex: self-hosted tunnels in Rust">
-<meta property="og:description" content="Expose local HTTP and TCP services on your own domain. TLS everywhere, one static binary, no database.">
+<meta property="og:description" content="Expose local HTTP and TCP services on your own domain. TLS everywhere, one static binary, no external database.">
 <meta property="og:image" content="https://bakhod1r.github.io/bridgex/assets/social-preview.png">
 <meta name="twitter:card" content="summary_large_image">
 <style>
@@ -87,6 +87,17 @@
   section { padding: 64px 0; border-top: 1px solid var(--line); }
   h2 { font-size: clamp(1.5rem, 3.2vw, 2rem); letter-spacing: -.02em; margin: 0 0 8px; line-height: 1.2; }
   .sub { color: var(--muted); margin: 0 0 32px; max-width: 60ch; }
+  section[id], .hero[id] { scroll-margin-top: 72px; }
+  .steps2 { margin: 18px 0 0; padding-left: 1.3rem; display: grid; gap: 14px; }
+  .steps2 li { padding-left: 6px; }
+  .steps2 li pre.block { margin: 10px 0; }
+  .shots { display: grid; gap: 16px; grid-template-columns: repeat(2, 1fr); margin-top: 20px; }
+  @media (max-width: 700px) { .shots { grid-template-columns: 1fr; } }
+  .shots figure { margin: 0; background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius); overflow: hidden; }
+  .shots img, .tour img { display: block; width: 100%; height: auto; }
+  .shots figcaption { padding: 10px 14px; color: var(--muted); font-size: .9rem; border-top: 1px solid var(--line); }
+  .tour { margin: 22px 0 0; border: 1px solid var(--line); border-radius: var(--radius); overflow: hidden; background: var(--surface); }
+  .badge-dev { display: inline-block; margin-left: 8px; padding: 2px 10px; border-radius: 99px; border: 1px solid var(--line); color: var(--muted); font: 600 .72rem/1.6 var(--mono, monospace); letter-spacing: .06em; text-transform: uppercase; vertical-align: middle; }
   .grid { display: grid; gap: 16px; grid-template-columns: repeat(3, 1fr); }
   @media (max-width: 900px) { .grid { grid-template-columns: repeat(2, 1fr); } }
   @media (max-width: 560px) { .grid { grid-template-columns: 1fr; } }
@@ -151,6 +162,7 @@
       <ul>
         <li class="opt"><a href="#features">Features</a></li>
         <li class="opt"><a href="#how">How it works</a></li>
+        <li class="opt"><a href="#console">Console</a></li>
         <li><a href="#server">Server</a></li>
         <li><a class="gh" href="https://github.com/bakhod1r/bridgex"><svg width="18" height="18" aria-hidden="true"><use href="#i-git"/></svg>&nbsp;GitHub</a></li>
       </ul>
@@ -162,7 +174,7 @@
   <div class="wrap hero" id="top">
     <img class="logo" src="assets/logo.png" alt="bridgex logo: a bridge between a laptop and a server" width="260" height="260">
     <h1>Self-hosted tunnels, <span class="x">built in Rust</span></h1>
-    <p class="lead">Put a service on your laptop at <code>https://name.your-domain.com</code> or on a public TCP port, through a server you control. TLS everywhere, one static binary, no database.</p>
+    <p class="lead">Put a service on your laptop at <code>https://name.your-domain.com</code> or on a public TCP port, through a server you control. TLS everywhere, one static binary, no external database.</p>
     <div class="cta">
       <a class="btn primary" href="https://github.com/bakhod1r/bridgex/releases"><svg aria-hidden="true"><use href="#i-down"/></svg>Download</a>
       <a class="btn" href="https://github.com/bakhod1r/bridgex"><svg aria-hidden="true"><use href="#i-git"/></svg>View source</a>
@@ -203,7 +215,7 @@
       <div class="grid">
         <article class="card"><span class="ico"><svg aria-hidden="true"><use href="#i-globe"/></svg></span><h3>HTTP and raw TCP</h3><p>Subdomains, custom hostnames, WebSocket upgrades. Anything that speaks TCP works: SSH, databases, game servers.</p></article>
         <article class="card"><span class="ico"><svg aria-hidden="true"><use href="#i-lock"/></svg></span><h3>Encrypted by default</h3><p>Control and data channels use rustls. Tokens and tunneled traffic never cross the network in plaintext.</p></article>
-        <article class="card"><span class="ico"><svg aria-hidden="true"><use href="#i-box"/></svg></span><h3>One binary, no database</h3><p>Static musl builds for Linux and macOS. Tokens live in a file, state lives in memory, deploys roll back on failure.</p></article>
+        <article class="card"><span class="ico"><svg aria-hidden="true"><use href="#i-box"/></svg></span><h3>One binary, tiny footprint</h3><p>Static musl builds for Linux and macOS. Tokens live in a file, state is in memory, with optional embedded SQLite for the console. Deploys roll back on failure.</p></article>
         <article class="card"><span class="ico"><svg aria-hidden="true"><use href="#i-shield"/></svg></span><h3>Safe to expose</h3><p>Per-user and per-tunnel limits, timeouts, per-IP rate limits, constant-time token checks and GitHub login with allow-lists.</p></article>
         <article class="card"><span class="ico"><svg aria-hidden="true"><use href="#i-gauge"/></svg></span><h3>Built to operate</h3><p>Prometheus <code>/metrics</code>, <code>/healthz</code>, graceful shutdown with drain, hardened systemd unit, trusted-proxy aware headers.</p></article>
         <article class="card"><span class="ico"><svg aria-hidden="true"><use href="#i-eye"/></svg></span><h3>Request inspector</h3><p><code>bridgex-debug</code> records every request that goes through a tunnel and shows it in a local web UI.</p></article>
@@ -237,30 +249,50 @@
     </div>
   </section>
 
+  <section id="console">
+    <div class="wrap">
+      <h2>Admin console <span class="badge-dev">in development</span></h2>
+      <p class="sub">An approval-gated console served by the server itself: who is online, what they run, and how it performs. Sign in with GitHub, Google or a local super admin.</p>
+      <figure class="tour"><img src="assets/console-tour.gif" alt="Tour of the admin console: sign-in, overview, tunnels, users, roles and limits, statistics and setup checks" width="960" height="600" loading="lazy"></figure>
+      <div class="shots">
+        <figure><img src="assets/screenshots/overview.png" alt="Overview with KPIs, traffic and status codes" loading="lazy"><figcaption>Live overview: traffic, errors, latency.</figcaption></figure>
+        <figure><img src="assets/screenshots/users.png" alt="Users with requests, traffic and rate limits" loading="lazy"><figcaption>Users, roles, limits and approvals.</figcaption></figure>
+        <figure><img src="assets/screenshots/statistics.png" alt="Statistics: bandwidth, status codes and latency" loading="lazy"><figcaption>Statistics per user and tunnel.</figcaption></figure>
+        <figure><img src="assets/screenshots/setup-dns.png" alt="Setup and DNS checks" loading="lazy"><figcaption>Setup: DNS records, config and live checks.</figcaption></figure>
+      </div>
+      <p class="sub" style="margin-top:16px">Screens come from the design mock with simulated data. The server side is being built in phases, see <a href="https://github.com/bakhod1r/bridgex/blob/main/ADMIN_PLAN.md">ADMIN_PLAN.md</a>.</p>
+    </div>
+  </section>
+
   <section id="server">
     <div class="wrap">
-      <h2>Run your own server</h2>
-      <p class="sub">You need a domain with a wildcard DNS record, a certificate for it, and a Linux box.</p>
-      <div class="two">
-        <div>
-<pre class="block"><span class="c"># DNS: *.tunnel.example.com  A  &lt;server ip&gt;</span>
-curl -fsSL https://bakhod1r.github.io/bridgex/install-server.sh | sudo bash -s -- \
+      <h2>Install: server, then client</h2>
+      <p class="sub">Four steps on a Linux box with a domain you control, then one command on your laptop.</p>
+      <ol class="steps2">
+        <li><b>Point DNS at the server.</b> Two records: <code>tunnel.example.com</code> and <code>*.tunnel.example.com</code>, both <code>A</code> to the server IP.</li>
+        <li><b>Get a certificate for both names.</b> Wildcards need Let's Encrypt's DNS-01 challenge, so certbot needs an API token for your DNS provider. The README has the full Hetzner example, renewal hook and troubleshooting.</li>
+        <li><b>Install the server.</b>
+<pre class="block">curl -fsSL https://bakhod1r.github.io/bridgex/install-server.sh | sudo bash -s -- \
   --domain tunnel.example.com \
   --cert /etc/letsencrypt/live/tunnel.example.com/fullchain.pem \
   --key  /etc/letsencrypt/live/tunnel.example.com/privkey.pem</pre>
-          <p class="sub" style="margin-bottom:0">One script: downloads the release, creates an unprivileged user, writes the config and a hashed token, installs the hardened systemd unit. See the README for the config reference, nginx setup and deploys.</p>
-        </div>
-        <div class="tablewrap">
-          <table>
-            <thead><tr><th>Platform</th><th>Architectures</th></tr></thead>
-            <tbody>
-              <tr><td>Linux (static musl)</td><td>x86_64, arm64</td></tr>
-              <tr><td>macOS</td><td>Apple Silicon, Intel</td></tr>
-              <tr><td>Windows</td><td>x86_64 (client)</td></tr>
-            </tbody>
-          </table>
-        </div>
+          One script: downloads the release (checksum verified), creates an unprivileged user, writes the config and a hashed admin token (printed once), installs the hardened systemd unit and waits for <code>/healthz</code>. Re-running it upgrades the binary and keeps your config.</li>
+        <li><b>Check it from the outside.</b> <code>scripts/check-setup.sh tunnel.example.com</code> verifies DNS, the certificate (apex and wildcard), the control port and the edge.</li>
+        <li><b>Install the client and open a tunnel.</b> Pick your platform in the install box at the top, then:
+<pre class="block">bridgex --server tunnel.example.com:4321 auth &lt;TOKEN&gt;
+bridgex --server tunnel.example.com:4321 http 3000 -s myapp   <span class="c"># https://myapp.tunnel.example.com</span></pre></li>
+      </ol>
+      <div class="tablewrap" style="margin-top:18px">
+        <table>
+          <thead><tr><th>Platform</th><th>Architectures</th></tr></thead>
+          <tbody>
+            <tr><td>Linux (static musl): server and client</td><td>x86_64, arm64</td></tr>
+            <tr><td>macOS: client</td><td>Apple Silicon, Intel</td></tr>
+            <tr><td>Windows: client</td><td>x86_64</td></tr>
+          </tbody>
+        </table>
       </div>
+      <p class="sub" style="margin-top:14px">More in the <a href="https://github.com/bakhod1r/bridgex#run-your-own-server">README</a>: TLS and renewal, nginx edge proxy, Docker, deploys and the config reference.</p>
     </div>
   </section>
 </main>

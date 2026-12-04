@@ -23,7 +23,7 @@ Rules (same as ROADMAP.md):
 
 | Topic | Decision |
 |---|---|
-| Hosting | Served by `bridgex-server` itself on the apex host: `https://bridgex.com/admin`, JSON API under `/admin/api`. The apex is never a tunnel host. nginx unchanged. |
+| Hosting | Served by `bridgex-server` itself, JSON API under `/admin/api`. Recommended console host: a separate registrable domain or a dedicated host tunnels cannot take (§7e, M7). Serving on the tunnel apex (`https://bridgex.com/admin`) is allowed but is a documented risk (M7). The console host is never a tunnel host. nginx unchanged. |
 | State | SQLite: users, tokens (SHA-256 hashes), reserved subdomains, usage rollups, request log (~30 d), append-only audit log, admin sessions. `tokens.toml` stays as bootstrap/fallback. |
 | UI | Embedded static SPA, small, no CDN, self-hosted fonts, Preact (vendored) following `design-system/bridgex-console/`. Assets embedded with `rust-embed`. |
 | Registration | Approval queue: user logs in with GitHub through the existing device-flow provider, lands in `pending`, admin approves and sets quotas. Google added later through the same `Authenticator` trait. |
@@ -119,9 +119,11 @@ migration to an existing DB, copies it to `bridgex.db.pre-v<N>.bak` with `VACUUM
 CREATE TABLE users (
   id            INTEGER PRIMARY KEY,
   user_key      TEXT NOT NULL UNIQUE,      -- exactly the UserId string: 'github:octocat', 'alice', later 'google:<sub>'
-  provider      TEXT NOT NULL,             -- 'github' | 'token' | 'file' | (later) 'google'
-  subject       TEXT NOT NULL,             -- provider-side stable id/login
+  provider      TEXT NOT NULL,             -- 'github' | 'token' | 'file' | 'local' | 'google'
+  subject       TEXT NOT NULL,             -- provider-side stable id (google: `sub`; local: username); never an email
   display_name  TEXT,
+  email         TEXT,                      -- attribute only (Google), never used as identity key
+  role          TEXT NOT NULL DEFAULT 'viewer' CHECK (role IN ('admin','member','viewer')),  -- console role (§7a)
   source        TEXT NOT NULL DEFAULT 'db' CHECK (source IN ('db','file')),
   status        TEXT NOT NULL CHECK (status IN ('pending','active','blocked','suspended','rejected')),
   status_reason TEXT,
@@ -244,7 +246,7 @@ CREATE INDEX usage_minute_user ON usage_minute(user_key, minute);
 CREATE TABLE audit_log (                   -- append-only
   id        INTEGER PRIMARY KEY,
   ts        INTEGER NOT NULL,
-  actor     TEXT NOT NULL,                 -- 'admin:<login>', 'system', 'system:rule:<name>', 'cli'
+  actor     TEXT NOT NULL,                 -- 'admin:<provider>:<subject>', 'system', 'system:rule:<name>', 'cli'
   action    TEXT NOT NULL,                 -- 'login','login_denied','logout','user.approve','user.block',
                                            -- 'token.create','token.revoke','tunnel.kick','ip.block',
                                            -- 'rule.update','retention.prune','registration.pending',...
@@ -261,7 +263,8 @@ CREATE TRIGGER audit_no_delete BEFORE DELETE ON audit_log BEGIN SELECT RAISE(ABO
 
 CREATE TABLE admin_sessions (
   id_sha256   BLOB PRIMARY KEY,            -- sha256(cookie value); raw id never stored
-  login       TEXT NOT NULL,
+  identity    TEXT NOT NULL,               -- '<provider>:<subject>' (e.g. 'local:alice', 'github:alice', 'google:1084...'); never a bare login
+  bound_ip    TEXT,                        -- first-session binding for temporary passwords (§7b)
   csrf_sha256 BLOB NOT NULL,
   created_at  INTEGER NOT NULL,
   last_seen_at INTEGER NOT NULL,
@@ -270,8 +273,26 @@ CREATE TABLE admin_sessions (
   user_agent  TEXT
 ) WITHOUT ROWID;
 
+CREATE TABLE admin_credentials (           -- local login only (§7b)
+  identity       TEXT PRIMARY KEY,         -- 'local:<username>'
+  phc_hash       TEXT NOT NULL,            -- '$argon2id$...' only
+  must_change    INTEGER NOT NULL DEFAULT 1,
+  temp_used_at   INTEGER,                  -- set on first successful use of a temporary password
+  temp_expires_at INTEGER,                 -- temporary password lifetime (24 h)
+  failed_count   INTEGER NOT NULL DEFAULT 0,
+  locked_until   INTEGER,
+  updated_at     INTEGER NOT NULL
+) WITHOUT ROWID;
+
 CREATE TABLE meta (k TEXT PRIMARY KEY, v TEXT NOT NULL) WITHOUT ROWID;  -- e.g. writer checkpoints
 ```
+
+Audit chain (S1-3, M11): `state.audit_key_file` (0600, 32+ bytes) makes the chain HMAC-SHA256. Rows below
+`meta.audit_keyed_from_id` (first row appended after the key was introduced) stay plain SHA-256; the
+boundary is MAC'd and cannot be removed or bypassed (unkeyed appends are refused). `meta` holds the
+chain anchor (last id and hash, MAC'd when keyed), moved in the same transaction as each append;
+`verify_chain` compares it with the real tail, so deleted trailing rows fail. The writer logs each new
+anchor with `tracing::info!(target = "audit_anchor")` for shipping to journald or a remote log.
 
 Audit log pruning is never automatic. `bridgex-server db prune-audit --before <date>` (CLI,
 A10) drops the delete trigger, deletes, recreates it in one transaction, and appends an
@@ -451,6 +472,102 @@ tunnels, approve/block user, list pending. Same handlers as the web API, actor `
 audited. Plus `bridgex-server admin approve|block|list-pending|grant --db <path>` subcommands that
 work with the server stopped. No credentials exist until the operator writes one.
 
+### 7a. Roles and server-side authorization (M9)
+
+Roles: `admin`, `member`, `viewer`; stored in `users.role` (default `viewer`; the first bootstrap
+identity is `admin`). Permissions (same keys as `console-mock`): `view_dashboard`, `view_tunnels`,
+`view_activity`, `pause`, `kick`, `manage_users`, `view_audit`, `manage_setup`.
+
+| Role | Default permissions |
+|---|---|
+| admin | all eight (cannot be reduced; `pause` is admin only) |
+| member | `view_dashboard`, `view_tunnels`, `view_activity` |
+| viewer | `view_dashboard`, `view_tunnels` |
+
+The role-to-permission map lives in SQLite (`meta` key `role_perms`, JSON), seeded with the defaults.
+Changing a user's role (`PATCH /users/{id}` with `role`) or a role's permissions
+(`PUT /roles/{role}`, admin row immutable) needs `manage_users`, is CSRF-protected, and writes an
+audit row (`role.change` / `role.permission`, details `{from,to}`) in the same transaction. A role
+change deletes that user's other sessions. Server-side only: the mock and SPA hide buttons as a
+convenience; the server checks the permission on every request, in middleware keyed by a static
+route table in `admin_web/api.rs`. Missing permission gives `403 {"error":{"code":"forbidden"}}`
+(no session gives 401); routes absent from the table are denied.
+
+| Route (under `/admin/api`) | Permission |
+|---|---|
+| `GET /session` | any valid session |
+| `GET /stats/*`, `GET /anomalies`, `GET /system` | `view_dashboard` |
+| `GET /tunnels`, `GET /tunnels/history` | `view_tunnels` |
+| `GET /requests` | `view_activity` |
+| `GET /stream` | per topic: `stats`=`view_dashboard`, `tunnels`=`view_tunnels`, `activity`=`view_activity` (unauthorised topic dropped or 403) |
+| `DELETE /tunnels/{id}` | `kick` |
+| live pause / resume (`POST /live/pause`, `POST /live/resume`) | `pause` (admin only by default) |
+| `GET /users`, `GET /users/{id}`, `GET /users/{id}/tokens`, `GET /roles` | `manage_users` |
+| `POST /users`, `PATCH /users/{id}`, `POST /users/{id}/approve\|reject\|block\|unblock`, `POST\|DELETE /users/{id}/tokens*`, `PUT /roles/{role}`, `POST /users/{id}/password-reset` | `manage_users` |
+| `GET /audit` | `view_audit` |
+| `GET\|POST\|DELETE /reserved`, `/ip-blocks`, `/rules`, `PATCH /rules/{id}`, setup and sign-in settings | `manage_setup` |
+
+### 7b. Local login (M10)
+
+- Hash: argon2id only (`$argon2id$` PHC; other algorithms rejected on load). Parameters (OWASP
+  minimum): memory 19456 KiB (19 MiB), iterations 2, parallelism 1; raising them is allowed, lowering is a
+  config error. Rehash on login when stored parameters are weaker than configured.
+- Compare: argon2 verify is constant time; unknown usernames verify against a fixed dummy hash so
+  timing and response are identical. Same message for unknown user and wrong password.
+- Limits: per-account exponential backoff (1 s doubling per consecutive failure to a 15 min cap,
+  stored in `admin_credentials.failed_count/locked_until`, reset on success; a locked account
+  answers 429 without checking the password). Per-IP limit `admin.login_per_min` (10) with IPv6 keyed on
+  its /64. Global limit `admin.login_global_per_min` (60) across all IPs; over it answers 429.
+  Every failure writes audit `login_failed` (identity, truncated IP; no password material).
+- Setup token: with `local_login` and no credential row, startup prints a one-time setup token
+  (32 random bytes, base64url, stdout only, valid 24 h, stored as SHA-256). The first sign-in needs
+  username, the setup token and a new password (min 12 characters, not equal to the temporary one);
+  the token is burned in the same transaction (`temp_used_at`), so it cannot be used twice, and the
+  resulting session is bound to the client IP and the creating session id (`bound_ip`). The file hash
+  (`super_admin_password_hash_file`) is refused once `meta.local_bootstrap_done` is set, so a DB reset
+  never re-enables the temporary password; recovery is the CLI `bridgex-server admin reset-local`.
+- Forced change: `must_change = 1` allows only `POST /admin/auth/password`, `GET /session` and
+  logout; every other route returns 403 `password_change_required`.
+- Admin reset: `POST /users/{id}/password-reset` (`manage_users`) generates a random temporary
+  password (shown once in the response, never logged), sets `must_change = 1`, `temp_expires_at`
+  = now + 24 h, deletes that user's sessions, and writes audit `password.reset`. The temporary
+  password works once (burned on first successful sign-in) and must be rotated before anything else.
+- Password change: needs the current password, min 12 characters, new hash replaces old, and all
+  other sessions of that identity are deleted (the current session is rotated to a new id).
+  Audit `password.change`.
+- Logs and audit never contain passwords, hashes or setup tokens (grep test on captured logs).
+
+### 7c. Google OIDC (M12)
+
+Authorization-code flow with PKCE (S256), `state` and `nonce`, bound in the `__Host-bx_oauth` cookie.
+Callback checks, all required: ID token signature verified against Google's JWKS (cached, refetched
+on unknown `kid`, `alg` RS256 only); `iss` is `https://accounts.google.com`; `aud` equals
+`google_client_id`; `exp` in the future (skew 60 s) and `iat` sane; `nonce` equals the cookie value;
+`email_verified == true`. Identity is `google:<sub>`; `email` is stored only as an attribute
+(`users.email`) and never matched for login. `admin_emails` is used once to bind a first admin
+(sets `users.role='admin'` for that `sub`); later logins match on `sub`. Optional `admin.google_hd`:
+when set, the `hd` claim must equal it, else 403. Denied logins audit `login_denied` with the reason
+class (no token contents).
+
+### 7d. Identities keyed by `provider:subject`
+
+Every identity is `<provider>:<subject>` (`github:alice`, `google:<sub>`, `local:alice`, `file:<id>`)
+in `users.user_key`, `admin_sessions.identity`, audit `actor` (`admin:<provider>:<subject>`),
+revocation checks and role lookups. A bare login is never a key: local `alice` and GitHub `alice`
+never share a session or role. Token-file ids must not contain `:` (enforced in
+`auth/token_file.rs`, L8, S1-1), so a file user cannot alias a prefixed identity.
+
+### 7e. Console origin (M7)
+
+Recommended: serve the console on a separate registrable domain (e.g. `console.example.net`) or a
+dedicated host that tunnels cannot take (name added to the reserved list, not the tunnel apex, own
+certificate), with `__Host-` cookies (no `Domain`). The apex option (`admin.host == domain`) works
+but is risk M7: every tunnel is same-site, so `SameSite=Strict` does not isolate it, tunnels can set
+`Domain=.<domain>` cookies (cookie-bomb lockout) and host look-alike login pages. When
+`admin.host == domain`, startup logs a warning naming M7, and the console ignores non-`__Host-`
+cookies before parsing and rejects `Cookie` headers over 8 KiB. Documented mitigation: submit the
+domain to the Public Suffix List.
+
 ## 8. API (`/admin/api`, JSON, session required)
 
 Errors: `{ "error": { "code": "not_found|forbidden|csrf|validation|rate_limited|conflict|internal", "message": "..." } }`.
@@ -459,7 +576,7 @@ Every mutating endpoint writes one `audit_log` row in the same transaction as th
 
 | Method + path | Purpose |
 |---|---|
-| `GET /session` | `{ login, csrf_token, expires_at, server: { version, domain } }`; 401 when none |
+| `GET /session` | `{ identity, role, permissions, must_change, csrf_token, expires_at, server: { version, domain } }`; 401 when none |
 | `POST /admin/auth/logout` | end session (CSRF) |
 | `GET /tunnels` | live, from Registry: id, user_key, hostname, protocol, public_port, opened_at, control_ip, conns_active, conns_total, bytes_in/out |
 | `DELETE /tunnels/{id}` | kick; body `{ reason }`; 404 unknown |
@@ -470,7 +587,7 @@ Every mutating endpoint writes one `audit_log` row in the same transaction as th
 | `POST /users/{id}/reject` | pending → rejected |
 | `POST /users/{id}/block` | body `{ reason, kick: true }`; kicks tunnels |
 | `POST /users/{id}/unblock` | → active (also clears suspension) |
-| `PATCH /users/{id}` | quotas, note, reserved_only |
+| `PATCH /users/{id}` | quotas, note, reserved_only, role (§7a) |
 | `POST /users` | pre-create a user (`provider`, `subject`) as active (invite without waiting) |
 | `GET /users/{id}/tokens` | metadata only |
 | `POST /users/{id}/tokens` | body `{ label }` → `{ id, token }` once; token = `bx_` + base64url(32 B) |
@@ -600,7 +717,7 @@ tunnel_history_days = 90
 
 [request_log]
 enabled = true
-ip_mode = "full"                    # "full" | "truncate" (/24 IPv4, /48 IPv6)
+ip_mode = "truncated"               # "truncated" (default; /24 IPv4, /48 IPv6) | "full"
 log_paths = true                    # false: store only the first path segment ("/api/…")
 sample_rate = 1.0                   # 0.0-1.0, applies to request_log rows only, never to rollups
 
@@ -621,6 +738,8 @@ local_users = false                 # needs local_login; super admin creates mor
 session_idle_mins = 30
 session_max_hours = 12
 login_per_min = 10
+login_global_per_min = 60           # all-IP cap on /admin/auth/*
+google_hd = ""                      # optional hosted-domain restriction (§7c)
 sse_max_clients = 32
 sse_tick_secs = 2
 dev_insecure_http = false           # loopback-only HTTP for tests/dev
@@ -644,9 +763,13 @@ README config table + `docs/` updated in the phase that adds each key.
   `User-Agent` (explicitly: `Authorization`, `Cookie`, `Set-Cookie`, `Proxy-Authorization`),
   query strings, TCP payloads, GitHub access tokens, bridgex tokens (hash only), session ids
   (hash only).
-- Retention defaults and knobs (§11), `ip_mode="truncate"`, `log_paths=false`,
+- Retention defaults and knobs (§11), `ip_mode="truncated"` (default), `log_paths=false`,
   `request_log.enabled=false` (rollups only). Audit log retained until pruned via CLI.
-- Who can see it: `admin_users` only. Data stays on the server; no telemetry.
+- IP truncation: every persisted IP (`request_log.ip`, `tunnel_sessions.client_ip`, `audit_log.ip`,
+  `admin_sessions.ip`) goes through the single `truncate_ip()` helper (IPv4 /24, IPv6 /48) when
+  `ip_mode = "truncated"`; no other code path writes an address to disk. Docs and README use the
+  value `"truncated"` (not `"truncate"`).
+- Who can see it: console users holding the matching permission (§7a). Data stays on the server; no telemetry.
 
 ## 13. Security checklist (verified by tests in the listed phase)
 
@@ -668,6 +791,18 @@ README config table + `docs/` updated in the phase that adds each key.
 | Body size limit on API requests (64 KiB) and JSON depth limit; unknown fields rejected | A6 |
 | Apex can never be registered as a tunnel host | A2 |
 | Secret file permission check (refuse group/other readable) | A4 |
+| Roles: table-driven test, every route in the §7a table returns 403 for each role lacking its permission and 2xx with it; `pause` admin only; unlisted route denied; mock-only hiding is not relied on | A4, A6 |
+| Role change and role-permission change persist in SQLite, write an audit row, and drop the user's other sessions | A6 |
+| Local login: only `$argon2id$` accepted, m>=19456 KiB, t>=2, p>=1; weaker parameters rejected on load | A4 |
+| Local login: per-account backoff (1 s doubling to 15 min) returns 429 while locked; global limit returns 429; IPv6 /64 shares a bucket; unknown user and wrong password are indistinguishable; `login_failed` audited | A4 |
+| Setup token / temporary password works exactly once (second use 401), expires after 24 h, session bound to first client; file hash refused after `local_bootstrap_done`; DB reset does not re-enable it | A4 |
+| `must_change` session can reach only the password-change endpoint (else 403); admin reset issues one-time temporary password, forces rotation, drops sessions, audits `password.reset` | A4, A6 |
+| Password change drops all other sessions of the identity; no password, hash or setup token in logs or audit (grep test) | A4 |
+| Google OIDC: bad signature, wrong `iss`, wrong `aud`, expired, wrong `nonce`, missing PKCE or `email_verified=false` each give 403; identity matched on `sub`, email change keeps access; `hd` mismatch gives 403 when configured | A4 |
+| Console origin: startup warning when `admin.host == domain` (M7); with a separate host, tunnel cannot claim it (reserved); oversized or non-`__Host-` cookies ignored | A2, A4 |
+| `provider:subject` everywhere: local `alice` and GitHub `alice` get distinct sessions and roles; revoking one leaves the other; token-file id containing `:` rejected | A4, A5 |
+| Privacy: `ip_mode` sample parses as `"truncated"`, `"truncate"` is rejected; every persisted IP (`request_log`, `tunnel_sessions`, `audit_log`, `admin_sessions`) equals `truncate_ip()` output (DB scan test) | A3, A6 |
+| `admin-ui/` has no `innerHTML` or inline handlers (grep test, L12); mock escapes all interpolated fields | A8 |
 | Hot path: queue full does not block or slow a request (test with 1-capacity queue and stalled writer) | A3 |
 
 ## 14. Testing strategy
@@ -837,6 +972,17 @@ helpers, CSRF middleware, Origin check, per-IP login limiter, `GET /admin/api/se
 logout, audit rows (`login`, `login_denied`, `logout`), admin-list reload on SIGHUP.
 Acceptance: `admin_auth.rs` (§14) all cases; security checklist rows marked A4.
 
+A4 as built (GitHub path; Google OIDC and local login are A4b): the session identity is
+`github:<numeric id>` (the allow-list matches the login, which is kept in `admin_identities.display`
+and re-checked on every request). Migration 0003 adds `admin_identities` (identity, provider,
+display, role) and renames `admin_sessions.login` to `identity` and adds `bound_ip` (0001 had the
+pre-amendment shape). The CSRF token is derived from the session cookie
+(`b64url(sha256("bridgex-csrf-v1:" || cookie))`) so `GET /session` can re-issue it while only its
+hash is stored. Logout is `POST /admin/api/logout`. Routes in the §7a table whose handlers do not
+exist yet pass authorization and answer 501 `not_implemented`. `meta.role_perms` is read with
+defaults when absent (no seed row). Extra audit actions: `session.revoked`. Config:
+`admin.login_global_per_min`.
+
 ### A5 — Registration gate, panel tokens, quotas, reserved names, blocks
 Tasks: §6 in full: `GatedAuth`, `DbTokenAuth`, snapshots, identity mode for GitHub with
 auto-approve lists, `Event::Register` → pending row + audit, per-user `UserLimits` in
@@ -923,3 +1069,5 @@ Acceptance:
    see their own tokens (hash prefix, created, last used), usage and quotas, and can revoke tokens.
 
 Multi-method sign-in (added 2026-12-03): the console accepts any of GitHub OAuth, Google OAuth or local login; at least one must be configured when `admin.enabled`. GitHub (`admin_users`, client id, secret file) and Google (`admin_emails`, client id, secret file) are all-or-none groups. `local_login` needs `super_admin_password_hash_file` (a PHC hash of a temporary super-admin password, forced change at first sign-in); `local_users` (needs `local_login`) lets the super admin create more users. Secrets stay in `*_file` paths, never inline. `registration.mode = "approval"` still requires `[github] enabled`.
+
+Console origin (S1-2, M7): recommended `admin.host` is a separate registrable domain or a dedicated reserved host that tunnels cannot take, with `__Host-` cookies. Hosting on the tunnel apex remains supported only as a documented risk with a startup warning (§7e). Roles, local-login hardening, Google OIDC checks and `provider:subject` keys are specified in §7a-§7d.

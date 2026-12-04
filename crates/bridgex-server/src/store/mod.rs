@@ -2,9 +2,11 @@
 //! writer. Nothing here is on the tunnel hot path; request handling only ever calls
 //! [`writer::EventSink::emit`], which never blocks.
 
+pub mod admin;
 pub mod audit;
 pub mod retention;
 pub mod rollup;
+pub mod users;
 pub mod writer;
 
 use std::path::{Path, PathBuf};
@@ -13,13 +15,38 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use rusqlite::{Connection, OpenFlags};
 
+/// The one place a client address becomes a persisted string. IPv4 keeps /24, IPv6 /48
+/// (IPv4-mapped IPv6 is treated as IPv4); `Full` keeps it whole; `None` stores nothing.
+pub fn truncate_ip(ip: std::net::IpAddr, mode: crate::config::IpMode) -> Option<String> {
+    use crate::config::IpMode;
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+    let ip = ip.to_canonical();
+    match (mode, ip) {
+        (IpMode::None, _) => None,
+        (IpMode::Full, ip) => Some(ip.to_string()),
+        (IpMode::Truncated, IpAddr::V4(v4)) => {
+            let [a, b, c, _] = v4.octets();
+            Some(Ipv4Addr::new(a, b, c, 0).to_string())
+        }
+        (IpMode::Truncated, IpAddr::V6(v6)) => {
+            let s = v6.segments();
+            Some(Ipv6Addr::new(s[0], s[1], s[2], 0, 0, 0, 0, 0).to_string())
+        }
+    }
+}
+
 /// Database file name inside the state directory.
 pub const DB_FILE: &str = "bridgex.db";
 /// Read-only connections kept for the admin API.
 pub const READ_POOL_SIZE: usize = 4;
 
 /// Migration scripts; entry `i` upgrades the schema to `user_version = i + 1`.
-const MIGRATIONS: &[&str] = &[include_str!("migrations/0001_init.sql")];
+const MIGRATIONS: &[&str] = &[
+    include_str!("migrations/0001_init.sql"),
+    include_str!("migrations/0002_audit_anchor.sql"),
+    include_str!("migrations/0003_admin_auth.sql"),
+    include_str!("migrations/0004_users_role.sql"),
+];
 
 /// Store failures.
 #[derive(Debug, thiserror::Error)]
@@ -36,6 +63,14 @@ pub enum StoreError {
          upgrade bridgex-server or restore a backup (bridgex.db.pre-v<N>.bak)"
     )]
     NewerSchema { found: u32, supported: u32 },
+    #[error("audit key: {0}")]
+    AuditKey(String),
+    #[error("{0}")]
+    Invalid(String),
+    #[error("{0} not found")]
+    NotFound(String),
+    #[error("{0}")]
+    Conflict(String),
     #[error("blocking store task failed: {0}")]
     Join(#[from] tokio::task::JoinError),
 }
@@ -219,7 +254,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(dir.path()).unwrap();
         let conn = store.writer_connection().unwrap();
-        assert_eq!(user_version(&conn).unwrap(), 1);
+        assert_eq!(user_version(&conn).unwrap(), 4);
         let tables = names(&conn, "table");
         for t in [
             "users",
@@ -233,6 +268,7 @@ mod tests {
             "usage_hour",
             "audit_log",
             "admin_sessions",
+            "admin_identities",
             "meta",
         ] {
             assert!(tables.iter().any(|n| n == t), "missing table {t}");
@@ -281,7 +317,7 @@ mod tests {
         let store = Store::open(dir.path()).unwrap();
         assert_eq!(
             user_version(&store.writer_connection().unwrap()).unwrap(),
-            1
+            4
         );
         assert!(!dir.path().join("bridgex.db.pre-v1.bak").exists());
     }
@@ -301,7 +337,7 @@ mod tests {
             err,
             StoreError::NewerSchema {
                 found: 99,
-                supported: 1
+                supported: 4
             }
         ));
         assert!(err.to_string().contains("newer"));
@@ -317,13 +353,19 @@ mod tests {
             .execute("INSERT INTO meta VALUES ('k','v')", [])
             .unwrap();
         drop(store);
-        let v2 = [MIGRATIONS[0], "CREATE TABLE extra (x INTEGER);"];
-        let store = Store::open_with(dir.path(), &v2).unwrap();
+        let v5 = [
+            MIGRATIONS[0],
+            MIGRATIONS[1],
+            MIGRATIONS[2],
+            MIGRATIONS[3],
+            "CREATE TABLE extra (x INTEGER);",
+        ];
+        let store = Store::open_with(dir.path(), &v5).unwrap();
         let conn = store.writer_connection().unwrap();
-        assert_eq!(user_version(&conn).unwrap(), 2);
+        assert_eq!(user_version(&conn).unwrap(), 5);
         assert!(names(&conn, "table").contains(&"extra".to_owned()));
-        let bak = Connection::open(dir.path().join("bridgex.db.pre-v1.bak")).unwrap();
-        assert_eq!(user_version(&bak).unwrap(), 1);
+        let bak = Connection::open(dir.path().join("bridgex.db.pre-v4.bak")).unwrap();
+        assert_eq!(user_version(&bak).unwrap(), 4);
         let v: String = bak
             .query_row("SELECT v FROM meta WHERE k='k'", [], |r| r.get(0))
             .unwrap();
@@ -335,19 +377,25 @@ mod tests {
     fn stale_backup_is_replaced_and_failed_migration_rolls_back() {
         let dir = tempfile::tempdir().unwrap();
         Store::open(dir.path()).unwrap();
-        std::fs::write(dir.path().join("bridgex.db.pre-v1.bak"), b"stale").unwrap();
-        let bad = [MIGRATIONS[0], "CREATE TABLE ok (x); THIS IS NOT SQL;"];
+        std::fs::write(dir.path().join("bridgex.db.pre-v4.bak"), b"stale").unwrap();
+        let bad = [
+            MIGRATIONS[0],
+            MIGRATIONS[1],
+            MIGRATIONS[2],
+            MIGRATIONS[3],
+            "CREATE TABLE ok (x); THIS IS NOT SQL;",
+        ];
         assert!(Store::open_with(dir.path(), &bad).is_err());
         let conn = Store::open(dir.path())
             .unwrap()
             .writer_connection()
             .unwrap();
-        assert_eq!(user_version(&conn).unwrap(), 1);
+        assert_eq!(user_version(&conn).unwrap(), 4);
         assert!(!names(&conn, "table").contains(&"ok".to_owned()));
-        let bak = Connection::open(dir.path().join("bridgex.db.pre-v1.bak")).unwrap();
+        let bak = Connection::open(dir.path().join("bridgex.db.pre-v4.bak")).unwrap();
         assert_eq!(
             user_version(&bak).unwrap(),
-            1,
+            4,
             "stale file replaced by real backup"
         );
     }
@@ -376,11 +424,84 @@ mod tests {
                 .read(|c| Ok(c.query_row("SELECT COUNT(*) FROM meta", [], |r| r.get::<_, i64>(0))?))
                 .await
                 .unwrap();
-            assert_eq!(n, 1);
+            assert_eq!(n, 3, "2 anchor rows + inserted");
         }
         let err = store
             .read(|c| Ok(c.execute("INSERT INTO meta VALUES ('b','2')", [])?))
             .await;
         assert!(err.is_err(), "pool connections are read-only");
+    }
+
+    #[test]
+    fn v1_database_upgrades_and_old_chain_still_verifies() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open_with(dir.path(), &MIGRATIONS[..1]).unwrap();
+        let conn = store.writer_connection().unwrap();
+        assert_eq!(user_version(&conn).unwrap(), 1);
+        // Pre-upgrade rows, written without any anchor, exactly as the old code did.
+        let d = serde_json::json!({});
+        let e = audit::AuditEntry {
+            actor: "a",
+            action: "b",
+            target: None,
+            details: &d,
+            ip: None,
+        };
+        audit::append(&conn, None, 1, &e).unwrap();
+        audit::append(&conn, None, 2, &e).unwrap();
+        conn.execute("DELETE FROM meta WHERE k LIKE 'audit_anchor%'", [])
+            .unwrap();
+        drop((conn, store));
+        let store = Store::open(dir.path()).unwrap();
+        let conn = store.writer_connection().unwrap();
+        assert_eq!(user_version(&conn).unwrap(), 4);
+        assert!(dir.path().join("bridgex.db.pre-v1.bak").exists());
+        let rep = audit::verify_chain(&conn, None).unwrap();
+        assert!(rep.ok() && rep.rows == 2);
+        // Re-running the migration changes nothing.
+        conn.execute_batch(MIGRATIONS[1]).unwrap();
+        assert!(audit::verify_chain(&conn, None).unwrap().ok());
+    }
+}
+
+#[cfg(test)]
+mod truncate_tests {
+    use super::truncate_ip;
+    use crate::config::IpMode;
+
+    #[test]
+    fn truncates_per_mode() {
+        let t = |ip: &str, m| truncate_ip(ip.parse().unwrap(), m);
+        assert_eq!(
+            t("203.0.113.77", IpMode::Truncated).as_deref(),
+            Some("203.0.113.0")
+        );
+        assert_eq!(
+            t("2001:db8:abcd:1234:5678::1", IpMode::Truncated).as_deref(),
+            Some("2001:db8:abcd::")
+        );
+        assert_eq!(
+            t("::ffff:198.51.100.9", IpMode::Truncated).as_deref(),
+            Some("198.51.100.0")
+        );
+        assert_eq!(t("::1", IpMode::Truncated).as_deref(), Some("::"));
+        assert_eq!(
+            t("203.0.113.77", IpMode::Full).as_deref(),
+            Some("203.0.113.77")
+        );
+        assert_eq!(
+            t("2001:db8::5", IpMode::Full).as_deref(),
+            Some("2001:db8::5")
+        );
+        assert_eq!(t("203.0.113.77", IpMode::None), None);
+    }
+
+    #[test]
+    fn none_parses_from_toml() {
+        let c: crate::config::RequestLogConfig = toml::from_str("ip_mode = \"none\"").unwrap();
+        assert_eq!(c.ip_mode, IpMode::None);
+        assert!(
+            toml::from_str::<crate::config::RequestLogConfig>("ip_mode = \"truncate\"").is_err()
+        );
     }
 }

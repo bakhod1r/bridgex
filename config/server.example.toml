@@ -1,5 +1,5 @@
 domain = "bridgex.example.com"
-control_addr = "0.0.0.0:4321"
+control_addr = "0.0.0.0:4321"   # non-loopback: needs tls_cert/tls_key below (or control_tls = false, dev only)
 http_addr = "0.0.0.0:80"
 private_port_range = [20000, 29999]
 public_tcp_port_range = [30000, 39999]
@@ -7,9 +7,10 @@ public_tcp_port_range = [30000, 39999]
 # private data ports are TLS too (control_tls defaults to true), so tokens and tunneled
 # traffic are encrypted between client and server. The cert must cover the hostname clients
 # use for the control port. Production servers should always set these.
-# tls_cert = "/etc/bridgex/fullchain.pem"
-# tls_key = "/etc/bridgex/privkey.pem"
-# control_tls = true            # false = plaintext control/data (dev only)
+tls_cert = "/etc/bridgex/fullchain.pem"
+tls_key = "/etc/bridgex/privkey.pem"
+# control_tls = true            # false = plaintext control/data (dev only). A non-loopback
+#                               # control_addr without TLS refuses to start unless this is false.
 # Public HTTPS listener (skip when a reverse proxy terminates HTTPS):
 # https_addr = "0.0.0.0:443"
 # http_redirect = true
@@ -18,7 +19,8 @@ public_tcp_port_range = [30000, 39999]
 # trusted_proxies = ["127.0.0.1/32", "::1/128"]
 admin_addr = "127.0.0.1:9090"   # /metrics and /healthz (omit to disable)
 forwarded_headers = true         # add X-Forwarded-For/Proto/Host to HTTP requests
-tokens_file = "config/tokens.example.toml"
+# Copy config/tokens.example.toml to config/tokens.toml and put your own token hash in it.
+tokens_file = "config/tokens.toml"
 
 [limits]
 tunnels_per_user = 3
@@ -26,6 +28,11 @@ conns_per_tunnel = 64
 pending_timeout_secs = 10
 idle_timeout_secs = 600          # close spliced connections silent this long
 control_conns_per_min = 10       # per client IP; 0 disables
+conns_per_ip_per_tunnel = 16     # public conns per visitor IP (IPv6 /64) per tunnel; 0 disables
+name_hold_secs = 600             # keep a released subdomain for its owner; 0 disables, max 86400
+max_public_conns = 16384         # global public connection cap; 0 disables
+unpaired_data_conns_per_ip = 8   # idle private-port sockets per foreign IP; 0 disables
+# pair_from_control_ip_only = false  # drop private-port sockets not from the control IP
 shutdown_grace_secs = 30
 
 # GitHub login: clients run `bridgex auth --github --github-client-id <id>`; the server
@@ -44,7 +51,10 @@ shutdown_grace_secs = 30
 # [retention]
 # request_log_days = 30
 # [request_log]
-# ip_mode = "truncated"           # "truncated" (IPv4 /24, IPv6 /48) | "full"
+# enabled = true                  # false: rollups only, no per-request rows
+# ip_mode = "truncated"           # "truncated" (IPv4 /24, IPv6 /48) | "full" | "none"
+# log_paths = true                # false: only the first path segment ("/api/…")
+# sample_rate = 1.0               # 0.0-1.0, request rows only; rollups are never sampled
 # [admin]
 # enabled = true
 # host = ""                       # default: domain; must not be a subdomain of it

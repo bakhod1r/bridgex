@@ -40,6 +40,20 @@ pub struct Limits {
     /// `Pair` read included). Over the cap a socket is closed at once. Default: twice
     /// `conns_per_tunnel`.
     pub unpaired_data_conns_per_tunnel: Option<usize>,
+    /// Unpaired private-port sockets per source IP (IPv6: /64) from addresses other than the
+    /// control connection's; `0` disables the sub-cap.
+    pub unpaired_data_conns_per_ip: usize,
+    /// Close private-port sockets from any IP but the control connection's before the handshake.
+    pub pair_from_control_ip_only: bool,
+    /// Concurrent public connections per visitor IP (IPv6: /64) per tunnel; over it HTTP gets
+    /// 429 and TCP is closed. `0` disables.
+    pub conns_per_ip_per_tunnel: usize,
+    /// Global cap on public connections (HTTP, HTTPS and TCP); excess is closed before any
+    /// handshake. `0` disables.
+    pub max_public_conns: usize,
+    /// Seconds a released subdomain stays reserved for its previous owner so nobody else can
+    /// claim it during a reconnect gap. `0` disables; max 86400.
+    pub name_hold_secs: u64,
 }
 
 impl Default for Limits {
@@ -56,6 +70,11 @@ impl Default for Limits {
             idle_timeout_secs: 600,
             control_conns_per_min: 10,
             unpaired_data_conns_per_tunnel: None,
+            unpaired_data_conns_per_ip: 8,
+            pair_from_control_ip_only: false,
+            conns_per_ip_per_tunnel: 16,
+            max_public_conns: 16_384,
+            name_hold_secs: 600,
         }
     }
 }
@@ -125,13 +144,41 @@ impl Default for GithubConfig {
     }
 }
 
+/// `https://` always; `http://` only when the host is loopback (127.0.0.0/8, ::1, localhost).
+fn base_url_ok(url: &str) -> bool {
+    if url.starts_with("https://") {
+        return true;
+    }
+    let Some(rest) = url.strip_prefix("http://") else {
+        return false;
+    };
+    let auth = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if auth.contains('@') {
+        return false;
+    }
+    let host = if let Some(r) = auth.strip_prefix('[') {
+        r.split(']').next().unwrap_or("")
+    } else {
+        auth.split(':').next().unwrap_or("")
+    };
+    host.eq_ignore_ascii_case("localhost")
+        || host
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
+}
+
 impl GithubConfig {
-    fn validate(&self) -> Result<(), ConfigError> {
+    /// With `approval` registration the lists only auto-approve, so they may be empty.
+    fn validate(&self, approval: bool) -> Result<(), ConfigError> {
         if !self.enabled {
             return Ok(());
         }
         let bad = |m: &str| Err(ConfigError::Invalid(m.to_owned()));
-        if self.allowed_users.is_empty() && self.allowed_orgs.is_empty() && !self.allow_any_user {
+        if !approval
+            && self.allowed_users.is_empty()
+            && self.allowed_orgs.is_empty()
+            && !self.allow_any_user
+        {
             return bad(
                 "github.enabled needs allowed_users, allowed_orgs or allow_any_user = true",
             );
@@ -150,8 +197,10 @@ impl GithubConfig {
         if self.cache_ttl_secs > 3600 {
             return bad("github.cache_ttl_secs must be <= 3600");
         }
-        if !(self.api_base.starts_with("https://") || self.api_base.starts_with("http://")) {
-            return bad("github.api_base must be an http(s) URL");
+        if !base_url_ok(&self.api_base) {
+            return bad(
+                "github.api_base must be an https:// URL (http:// only for a loopback host)",
+            );
         }
         Ok(())
     }
@@ -170,6 +219,10 @@ pub struct StateConfig {
     pub writer_batch: usize,
     #[serde(default = "default_writer_flush_ms")]
     pub writer_flush_ms: u64,
+    /// File holding the HMAC key (32+ bytes, mode 0600) for the audit hash chain. Unset keeps
+    /// the unkeyed chain and logs a startup warning.
+    #[serde(default)]
+    pub audit_key_file: Option<PathBuf>,
 }
 
 fn default_event_queue() -> usize {
@@ -189,6 +242,13 @@ impl StateConfig {
         let bad = |m: &str| Err(ConfigError::Invalid(m.to_owned()));
         if self.dir.as_os_str().is_empty() {
             return bad("state.dir must not be empty");
+        }
+        if self
+            .audit_key_file
+            .as_ref()
+            .is_some_and(|p| p.as_os_str().is_empty())
+        {
+            return bad("state.audit_key_file must not be empty");
         }
         if !(1..=1_000_000).contains(&self.event_queue) {
             return bad("state.event_queue must be 1..=1000000");
@@ -261,6 +321,8 @@ pub enum IpMode {
     Truncated,
     /// Full addresses (operator opt-in).
     Full,
+    /// No address is persisted.
+    None,
 }
 
 /// What the request log records.
@@ -329,6 +391,8 @@ pub struct AdminConfig {
     pub session_idle_mins: u32,
     pub session_max_hours: u32,
     pub login_per_min: u32,
+    /// All-IP cap on `/admin/auth/*` per minute.
+    pub login_global_per_min: u32,
     pub sse_max_clients: usize,
     pub sse_tick_secs: u32,
     /// Allow plain HTTP from loopback peers (tests and local dev only).
@@ -354,6 +418,7 @@ impl Default for AdminConfig {
             session_idle_mins: 30,
             session_max_hours: 12,
             login_per_min: 10,
+            login_global_per_min: 60,
             sse_max_clients: 32,
             sse_tick_secs: 2,
             dev_insecure_http: false,
@@ -452,6 +517,9 @@ impl AdminConfig {
         if !(1..=1000).contains(&self.login_per_min) {
             return bad("admin.login_per_min must be 1..=1000");
         }
+        if !(1..=100_000).contains(&self.login_global_per_min) {
+            return bad("admin.login_global_per_min must be 1..=100000");
+        }
         if !(1..=10_000).contains(&self.sse_max_clients) {
             return bad("admin.sse_max_clients must be 1..=10000");
         }
@@ -504,15 +572,15 @@ impl AdminConfig {
         if self.local_login && !path_set(&self.super_admin_password_hash_file) {
             return bad("admin.local_login requires super_admin_password_hash_file");
         }
-        if !(self.google_oauth_base.starts_with("https://")
-            || self.google_oauth_base.starts_with("http://"))
-        {
-            return bad("admin.google_oauth_base must be an http(s) URL");
+        if !base_url_ok(&self.google_oauth_base) {
+            return bad(
+                "admin.google_oauth_base must be an https:// URL (http:// only for a loopback host)",
+            );
         }
-        if !(self.github_oauth_base.starts_with("https://")
-            || self.github_oauth_base.starts_with("http://"))
-        {
-            return bad("admin.github_oauth_base must be an http(s) URL");
+        if !base_url_ok(&self.github_oauth_base) {
+            return bad(
+                "admin.github_oauth_base must be an https:// URL (http:// only for a loopback host)",
+            );
         }
         if !self.host.is_empty() {
             if !valid_host(&self.host) {
@@ -599,8 +667,14 @@ pub struct Config {
     /// TLS for the control listener and the private data listeners (tokens and tunneled
     /// traffic then never cross the network in plaintext). Defaults to on when `tls_cert` is
     /// set; `false` is for dev and tests only.
+    ///
+    /// A non-loopback `control_addr` without TLS refuses to start unless this is set to
+    /// `false` explicitly (audit L15).
     #[serde(default)]
     pub control_tls: Option<bool>,
+    /// File this config was loaded from; lets `SIGHUP` re-read the `[github]` lists.
+    #[serde(skip)]
+    pub source_path: Option<PathBuf>,
     /// Peers (typically a local reverse proxy) whose `X-Forwarded-*` headers are honored and
     /// extended instead of replaced.
     #[serde(default)]
@@ -692,6 +766,7 @@ impl Config {
             public_https: None,
             http_redirect: false,
             control_tls: None,
+            source_path: None,
             trusted_proxies: Vec::new(),
             admin_addr: None,
             forwarded_headers: true,
@@ -728,9 +803,22 @@ impl Config {
             source,
         })?;
         let mut cfg: Self = toml::from_str(&text)?;
+        cfg.source_path = Some(path.to_owned());
         cfg.admin.normalize();
         cfg.validate()?;
         Ok(cfg)
+    }
+
+    /// Non-fatal startup warnings (audit M7).
+    pub fn warnings(&self) -> Vec<String> {
+        let mut w = Vec::new();
+        if self.admin.enabled && self.admin.effective_host(&self.domain) == self.domain {
+            w.push(format!(
+                "admin console is served on the apex domain {:?}: tunnel pages are same-site with it; set admin.host to a separate registrable domain",
+                self.domain
+            ));
+        }
+        w
     }
 
     pub fn validate(&self) -> Result<(), ConfigError> {
@@ -756,16 +844,35 @@ impl Config {
         if has_cert && self.https_addr.is_none() && !self.control_tls_enabled() {
             return bad("tls_cert is unused: set https_addr or enable control_tls");
         }
+        if !self.control_tls_enabled()
+            && self.control_tls != Some(false)
+            && !self.control_addr.ip().is_loopback()
+        {
+            return bad(
+                "control listener is non-loopback without TLS: set tls_cert and tls_key, or set control_tls = false explicitly to accept plaintext tokens",
+            );
+        }
         if self.http_redirect && self.https_addr.is_none() {
             return bad("http_redirect requires https_addr");
         }
-        self.github.validate()?;
+        self.github
+            .validate(self.registration.mode == RegistrationMode::Approval)?;
         if let Some(state) = &self.state {
             state.validate()?;
         }
         self.retention.validate()?;
         self.request_log.validate()?;
         self.admin.validate(&self.domain, self.state.is_some())?;
+        if self.admin.dev_insecure_http {
+            if !self.http_addr.ip().is_loopback() {
+                return bad("admin.dev_insecure_http requires a loopback http_addr");
+            }
+            if !self.trusted_proxies.is_empty() {
+                return bad(
+                    "admin.dev_insecure_http cannot be combined with trusted_proxies (a proxy peer is always loopback)",
+                );
+            }
+        }
         self.registration
             .validate(self.state.is_some(), self.github.enabled)?;
         let l = &self.limits;
@@ -777,6 +884,17 @@ impl Config {
         }
         if l.unpaired_data_conns_per_tunnel == Some(0) {
             return bad("limits.unpaired_data_conns_per_tunnel must be >= 1");
+        }
+        if l.unpaired_data_conns_per_ip > u32::MAX as usize >> 4
+            || l.conns_per_ip_per_tunnel > u32::MAX as usize >> 4
+        {
+            return bad("limits.*_per_ip caps out of range");
+        }
+        if l.max_public_conns > 1 << 24 {
+            return bad("limits.max_public_conns out of range (max 16777216)");
+        }
+        if l.name_hold_secs > 86_400 {
+            return bad("limits.name_hold_secs out of range (max 86400)");
         }
         if l.heartbeat_secs == 0 || l.heartbeat_miss_limit == 0 {
             return bad("limits.heartbeat_secs and heartbeat_miss_limit must be >= 1");
@@ -793,12 +911,19 @@ impl Config {
 
 #[cfg(test)]
 mod tests {
+    /// `Config::new` listens on 0.0.0.0 (plaintext is refused there); tests use loopback.
+    fn loopback_cfg(domain: impl Into<String>, tokens: impl Into<PathBuf>) -> Config {
+        let mut c = Config::new(domain, tokens);
+        c.control_addr = "127.0.0.1:4321".parse().unwrap();
+        c
+    }
+
     use super::*;
 
     #[test]
     fn minimal_toml_gets_defaults() {
         let cfg: Config = toml::from_str(
-            "domain = \"x.dev\"\ntokens_file = \"t.toml\"\nhttps_addr = \"0.0.0.0:443\"\n\
+            "domain = \"x.dev\"\ncontrol_addr = \"127.0.0.1:4321\"\ntokens_file = \"t.toml\"\nhttps_addr = \"0.0.0.0:443\"\n\
              tls_cert = \"c.pem\"\ntls_key = \"k.pem\"\nhttp_redirect = true",
         )
         .unwrap();
@@ -809,9 +934,24 @@ mod tests {
     }
 
     #[test]
+    fn non_loopback_plaintext_control_needs_explicit_opt_out() {
+        let mut cfg = Config::new("x.test", "t.toml");
+        cfg.control_addr = "0.0.0.0:4321".parse().unwrap();
+        let err = cfg.validate().unwrap_err().to_string();
+        assert!(err.contains("control_tls = false"), "{err}");
+        cfg.control_tls = Some(false);
+        cfg.validate().unwrap();
+        cfg.control_tls = None;
+        cfg.control_addr = "127.0.0.1:4321".parse().unwrap();
+        cfg.validate().unwrap();
+        cfg.control_addr = "[::1]:4321".parse().unwrap();
+        cfg.validate().unwrap();
+    }
+
+    #[test]
     fn control_tls_defaults_follow_cert_and_proxies_parse() {
         let mut cfg: Config = toml::from_str(
-            "domain=\"x.dev\"\ntokens_file=\"t\"\ntrusted_proxies=[\"127.0.0.1/32\",\"::1\"]",
+            "domain=\"x.dev\"\ncontrol_addr=\"127.0.0.1:4321\"\ntokens_file=\"t\"\ntrusted_proxies=[\"127.0.0.1/32\",\"::1\"]",
         )
         .unwrap();
         assert!(!cfg.control_tls_enabled());
@@ -822,7 +962,7 @@ mod tests {
         cfg.control_tls = Some(false);
         assert!(!cfg.control_tls_enabled());
         assert!(toml::from_str::<Config>(
-            "domain=\"x.dev\"\ntokens_file=\"t\"\ntrusted_proxies=[\"bogus\"]"
+            "domain=\"x.dev\"\ncontrol_addr=\"127.0.0.1:4321\"\ntokens_file=\"t\"\ntrusted_proxies=[\"bogus\"]"
         )
         .is_err());
     }
@@ -847,7 +987,7 @@ mod tests {
 
     #[test]
     fn public_https_defaults_to_https_addr_and_can_be_forced() {
-        let mut cfg = Config::new("x.dev", "t");
+        let mut cfg = loopback_cfg("x.dev", "t");
         assert!(!cfg.public_https_enabled());
         cfg.public_https = Some(true);
         assert!(cfg.public_https_enabled());
@@ -860,7 +1000,7 @@ mod tests {
 
     #[test]
     fn unpaired_cap_defaults_to_twice_conns_per_tunnel() {
-        let mut cfg = Config::new("x.dev", "t");
+        let mut cfg = loopback_cfg("x.dev", "t");
         cfg.limits.conns_per_tunnel = 5;
         assert_eq!(cfg.limits.unpaired_cap(), 10);
         cfg.limits.unpaired_data_conns_per_tunnel = Some(3);
@@ -871,7 +1011,7 @@ mod tests {
 
     #[test]
     fn github_requires_allow_list() {
-        let mut cfg = Config::new("x.dev", "t");
+        let mut cfg = loopback_cfg("x.dev", "t");
         cfg.github.enabled = true;
         assert!(cfg.validate().is_err());
         cfg.github.allowed_users = vec!["alice".into()];
@@ -882,7 +1022,7 @@ mod tests {
         cfg.github.request_timeout_secs = 0;
         assert!(cfg.validate().is_err());
         let parsed: Config = toml::from_str(
-            "domain=\"x.dev\"\ntokens_file=\"t\"\n[github]\nenabled=true\nallowed_orgs=[\"acme\"]",
+            "domain=\"x.dev\"\ncontrol_addr=\"127.0.0.1:4321\"\ntokens_file=\"t\"\n[github]\nenabled=true\nallowed_orgs=[\"acme\"]",
         )
         .unwrap();
         parsed.validate().unwrap();
@@ -891,10 +1031,10 @@ mod tests {
 
     #[test]
     fn invalid_values_rejected() {
-        let mut cfg = Config::new("x.dev", "t");
+        let mut cfg = loopback_cfg("x.dev", "t");
         cfg.private_port_range = [10, 5];
         assert!(cfg.validate().is_err());
-        let mut cfg = Config::new("X.dev", "t");
+        let mut cfg = loopback_cfg("X.dev", "t");
         assert!(cfg.validate().is_err());
         cfg.domain = "x.dev".into();
         cfg.limits.heartbeat_secs = 0;
@@ -903,7 +1043,7 @@ mod tests {
 
     #[test]
     fn tls_options_must_be_consistent() {
-        let mut cfg = Config::new("x.dev", "t");
+        let mut cfg = loopback_cfg("x.dev", "t");
         cfg.https_addr = Some("127.0.0.1:443".parse().unwrap());
         assert!(cfg.validate().is_err());
         cfg.tls_cert = Some("c.pem".into());
@@ -929,7 +1069,7 @@ mod tests {
     }
 
     fn github_on() -> Config {
-        let mut cfg = Config::new("x.dev", "t");
+        let mut cfg = loopback_cfg("x.dev", "t");
         cfg.github.enabled = true;
         cfg.github.allow_any_user = true;
         cfg
@@ -971,9 +1111,13 @@ mod tests {
         assert!(cfg.validate().unwrap_err().to_string().contains("api_base"));
         cfg.github.api_base = "http://127.0.0.1:1".into();
         cfg.validate().unwrap();
+        cfg.github.api_base = "http://api.github.com".into();
+        assert!(cfg.validate().unwrap_err().to_string().contains("api_base"));
+        cfg.github.api_base = "https://api.github.com".into();
+        cfg.validate().unwrap();
 
         // Disabled: nonsense is ignored.
-        let mut cfg = Config::new("x.dev", "t");
+        let mut cfg = loopback_cfg("x.dev", "t");
         cfg.github.request_timeout_secs = 0;
         cfg.github.api_base = "nope".into();
         cfg.validate().unwrap();
@@ -982,14 +1126,14 @@ mod tests {
     #[test]
     fn port_ranges_must_be_zero_zero_or_real() {
         for bad in [[0, 5], [5, 0], [9, 3]] {
-            let mut cfg = Config::new("x.dev", "t");
+            let mut cfg = loopback_cfg("x.dev", "t");
             cfg.private_port_range = bad;
             assert!(cfg.validate().is_err(), "{bad:?}");
-            let mut cfg = Config::new("x.dev", "t");
+            let mut cfg = loopback_cfg("x.dev", "t");
             cfg.public_tcp_port_range = bad;
             assert!(cfg.validate().is_err(), "{bad:?}");
         }
-        let mut cfg = Config::new("x.dev", "t");
+        let mut cfg = loopback_cfg("x.dev", "t");
         cfg.private_port_range = [4000, 4000];
         cfg.validate().unwrap();
     }
@@ -997,7 +1141,15 @@ mod tests {
     #[test]
     fn limits_are_bounds_checked() {
         type Tweak = fn(&mut Config);
-        let tweaks: [(&str, Tweak); 7] = [
+        let tweaks: [(&str, Tweak); 11] = [
+            ("per_ip", |c| c.limits.conns_per_ip_per_tunnel = usize::MAX),
+            ("per_ip", |c| {
+                c.limits.unpaired_data_conns_per_ip = usize::MAX
+            }),
+            ("max_public_conns", |c| {
+                c.limits.max_public_conns = usize::MAX
+            }),
+            ("name_hold_secs", |c| c.limits.name_hold_secs = 86_401),
             ("tunnels_per_user", |c| c.limits.tunnels_per_user = 0),
             ("conns_per_tunnel", |c| c.limits.conns_per_tunnel = 0),
             ("conns_per_tunnel", |c| {
@@ -1013,20 +1165,51 @@ mod tests {
             }),
         ];
         for (what, tweak) in tweaks {
-            let mut cfg = Config::new("x.dev", "t");
+            let mut cfg = loopback_cfg("x.dev", "t");
             tweak(&mut cfg);
             let err = cfg.validate().unwrap_err().to_string();
             assert!(err.contains(what), "{what}: {err}");
         }
-        let mut cfg = Config::new("x.dev", "t");
+        let mut cfg = loopback_cfg("x.dev", "t");
         cfg.limits.http_head_max_bytes = 256;
         cfg.validate().unwrap();
     }
 
     #[test]
+    fn public_cap_defaults_and_zero_disables() {
+        let l = Limits::default();
+        assert_eq!(l.max_public_conns, 16_384);
+        assert_eq!(l.conns_per_ip_per_tunnel, 16);
+        assert_eq!(l.unpaired_data_conns_per_ip, 8);
+        assert!(!l.pair_from_control_ip_only);
+        let mut cfg = loopback_cfg("x.dev", "t");
+        cfg.limits.max_public_conns = 0;
+        cfg.limits.conns_per_ip_per_tunnel = 0;
+        cfg.limits.unpaired_data_conns_per_ip = 0;
+        cfg.validate().unwrap();
+        cfg.limits.max_public_conns = 1 << 24;
+        cfg.validate().unwrap();
+        let ok: Limits =
+            toml::from_str("max_public_conns = 5\nconns_per_ip_per_tunnel = 2").unwrap();
+        assert_eq!((ok.max_public_conns, ok.conns_per_ip_per_tunnel), (5, 2));
+    }
+
+    #[test]
+    fn name_hold_default_zero_and_bounds() {
+        assert_eq!(Limits::default().name_hold_secs, 600);
+        let mut cfg = loopback_cfg("x.dev", "t");
+        cfg.limits.name_hold_secs = 0;
+        cfg.validate().unwrap();
+        cfg.limits.name_hold_secs = 86_400;
+        cfg.validate().unwrap();
+        cfg.limits.name_hold_secs = 86_401;
+        assert!(cfg.validate().is_err());
+    }
+
+    #[test]
     fn domain_rules() {
         for bad in ["", ".x.dev", "X.dev"] {
-            let cfg = Config::new(bad, "t");
+            let cfg = loopback_cfg(bad, "t");
             assert!(cfg.validate().is_err(), "{bad:?}");
         }
     }
@@ -1060,7 +1243,9 @@ mod tests {
 
     const ALL_SECTIONS: &str = r#"
 domain = "x.dev"
+control_addr = "127.0.0.1:4321"
 tokens_file = "t.toml"
+http_addr = "127.0.0.1:8080"
 [github]
 enabled = true
 allowed_users = ["alice"]
@@ -1107,8 +1292,65 @@ default_max_tunnels = 7
     }
 
     #[test]
+    fn base_url_rules() {
+        for ok in [
+            "https://x.example",
+            "http://127.0.0.1:1",
+            "http://127.9.9.9/a",
+            "http://[::1]:80",
+            "http://localhost:9",
+        ] {
+            assert!(base_url_ok(ok), "{ok}");
+        }
+        for bad in [
+            "http://example.com",
+            "http://127.0.0.1.evil.com",
+            "http://localhost@evil.com",
+            "ftp://x",
+            "nope",
+        ] {
+            assert!(!base_url_ok(bad), "{bad}");
+        }
+        let mut cfg = full();
+        cfg.admin.github_oauth_base = "http://evil.example".into();
+        assert!(err_of(&cfg).contains("github_oauth_base"));
+        let mut cfg = full();
+        cfg.admin.google_oauth_base = "http://evil.example".into();
+        assert!(err_of(&cfg).contains("google_oauth_base"));
+        cfg.admin.google_oauth_base = "https://accounts.google.com".into();
+        cfg.validate().unwrap();
+    }
+
+    #[test]
+    fn dev_insecure_http_rules() {
+        let mut cfg = full();
+        cfg.validate().unwrap();
+        cfg.http_addr = "0.0.0.0:80".parse().unwrap();
+        assert!(err_of(&cfg).contains("loopback http_addr"));
+        let mut cfg = full();
+        cfg.trusted_proxies = vec!["127.0.0.1/32".parse().unwrap()];
+        assert!(err_of(&cfg).contains("trusted_proxies"));
+        cfg.admin.dev_insecure_http = false;
+        cfg.validate().unwrap();
+    }
+
+    #[test]
+    fn apex_console_warning() {
+        let mut cfg = full();
+        cfg.admin.host = String::new();
+        assert_eq!(cfg.warnings().len(), 1);
+        cfg.admin.host = "x.dev".into();
+        assert_eq!(cfg.warnings().len(), 1);
+        cfg.admin.host = "console.example.org".into();
+        assert!(cfg.warnings().is_empty());
+        cfg.admin.host = String::new();
+        cfg.admin.enabled = false;
+        assert!(cfg.warnings().is_empty());
+    }
+
+    #[test]
     fn defaults_keep_console_off() {
-        let cfg = Config::new("x.dev", "t");
+        let cfg = loopback_cfg("x.dev", "t");
         cfg.validate().unwrap();
         assert!(cfg.state.is_none());
         assert!(!cfg.admin.enabled);
@@ -1117,11 +1359,13 @@ default_max_tunnels = 7
         assert_eq!(cfg.retention.request_log_days, 30);
         assert_eq!(cfg.admin.github_oauth_base, "https://github.com");
         assert_eq!(cfg.admin.effective_host("x.dev"), "x.dev");
-        let parsed: Config = toml::from_str("domain=\"x.dev\"\ntokens_file=\"t\"").unwrap();
+        let parsed: Config =
+            toml::from_str("domain=\"x.dev\"\ncontrol_addr=\"127.0.0.1:4321\"\ntokens_file=\"t\"")
+                .unwrap();
         assert!(parsed.state.is_none() && !parsed.admin.enabled);
         // Empty sections are accepted and equal the defaults.
         let parsed: Config = toml::from_str(
-            "domain=\"x.dev\"\ntokens_file=\"t\"\n[retention]\n[request_log]\n[admin]\n[registration]",
+            "domain=\"x.dev\"\ncontrol_addr=\"127.0.0.1:4321\"\ntokens_file=\"t\"\n[retention]\n[request_log]\n[admin]\n[registration]",
         )
         .unwrap();
         parsed.validate().unwrap();
@@ -1141,7 +1385,7 @@ default_max_tunnels = 7
         assert_eq!(cfg.registration.mode, RegistrationMode::Approval);
         assert_eq!(cfg.admin.effective_host("x.dev"), "console.example.org");
         let only_dir: Config =
-            toml::from_str("domain=\"x.dev\"\ntokens_file=\"t\"\n[state]\ndir=\"/d\"").unwrap();
+            toml::from_str("domain=\"x.dev\"\ncontrol_addr=\"127.0.0.1:4321\"\ntokens_file=\"t\"\n[state]\ndir=\"/d\"").unwrap();
         only_dir.validate().unwrap();
         let st = only_dir.state.unwrap();
         assert_eq!(
@@ -1179,7 +1423,9 @@ default_max_tunnels = 7
             "admin\nbogus=1",
             "registration\nbogus=1",
         ] {
-            let text = format!("domain=\"x.dev\"\ntokens_file=\"t\"\n[{section}");
+            let text = format!(
+                "domain=\"x.dev\"\ncontrol_addr=\"127.0.0.1:4321\"\ntokens_file=\"t\"\n[{section}"
+            );
             assert!(toml::from_str::<Config>(&text).is_err(), "{section}");
         }
         for bad in [
@@ -1187,7 +1433,9 @@ default_max_tunnels = 7
             "[registration]\nmode=\"open\"",
             "[state]",
         ] {
-            let text = format!("domain=\"x.dev\"\ntokens_file=\"t\"\n{bad}");
+            let text = format!(
+                "domain=\"x.dev\"\ncontrol_addr=\"127.0.0.1:4321\"\ntokens_file=\"t\"\n{bad}"
+            );
             assert!(toml::from_str::<Config>(&text).is_err(), "{bad}");
         }
     }
@@ -1195,8 +1443,11 @@ default_max_tunnels = 7
     #[test]
     fn state_rules() {
         type Tweak = fn(&mut StateConfig);
-        let cases: [(&str, Tweak); 7] = [
+        let cases: [(&str, Tweak); 8] = [
             ("state.dir", |s| s.dir = PathBuf::new()),
+            ("audit_key_file", |s| {
+                s.audit_key_file = Some(PathBuf::new())
+            }),
             ("event_queue", |s| s.event_queue = 0),
             ("event_queue", |s| s.event_queue = 1_000_001),
             ("writer_batch", |s| s.writer_batch = 0),
@@ -1226,11 +1477,11 @@ default_max_tunnels = 7
             ("request_log_max_rows", |r| r.request_log_max_rows = 0),
         ];
         for (what, tweak) in cases {
-            let mut cfg = Config::new("x.dev", "t");
+            let mut cfg = loopback_cfg("x.dev", "t");
             tweak(&mut cfg.retention);
             assert!(err_of(&cfg).contains(what), "{what}");
         }
-        let mut cfg = Config::new("x.dev", "t");
+        let mut cfg = loopback_cfg("x.dev", "t");
         cfg.retention.request_log_days = 3650;
         cfg.validate().unwrap();
     }
@@ -1238,12 +1489,12 @@ default_max_tunnels = 7
     #[test]
     fn request_log_sample_rate_bounds() {
         for bad in [-0.1, 1.1, f64::NAN, f64::INFINITY] {
-            let mut cfg = Config::new("x.dev", "t");
+            let mut cfg = loopback_cfg("x.dev", "t");
             cfg.request_log.sample_rate = bad;
             assert!(err_of(&cfg).contains("sample_rate"), "{bad}");
         }
         for ok in [0.0, 0.25, 1.0] {
-            let mut cfg = Config::new("x.dev", "t");
+            let mut cfg = loopback_cfg("x.dev", "t");
             cfg.request_log.sample_rate = ok;
             cfg.validate().unwrap();
         }
@@ -1294,7 +1545,7 @@ default_max_tunnels = 7
         for host in ["", ".x.dev", "x.dev."] {
             assert!(!valid_host(host), "{host:?}");
         }
-        let mut cfg = Config::new("x.dev", "t");
+        let mut cfg = loopback_cfg("x.dev", "t");
         cfg.admin.admin_users = vec!["!!".into()];
         cfg.validate().unwrap();
     }
@@ -1302,7 +1553,7 @@ default_max_tunnels = 7
     #[test]
     fn admin_numeric_bounds() {
         type Tweak = fn(&mut AdminConfig);
-        let cases: [(&str, Tweak); 9] = [
+        let cases: [(&str, Tweak); 10] = [
             ("session_idle_mins", |a| a.session_idle_mins = 0),
             ("session_idle_mins", |a| a.session_idle_mins = 1441),
             ("session_max_hours", |a| a.session_max_hours = 0),
@@ -1312,16 +1563,17 @@ default_max_tunnels = 7
                 a.session_max_hours = 1;
             }),
             ("login_per_min", |a| a.login_per_min = 0),
+            ("login_global_per_min", |a| a.login_global_per_min = 0),
             ("sse_max_clients", |a| a.sse_max_clients = 0),
             ("sse_tick_secs", |a| a.sse_tick_secs = 0),
             ("sse_tick_secs", |a| a.sse_tick_secs = 61),
         ];
         for (what, tweak) in cases {
-            let mut cfg = Config::new("x.dev", "t");
+            let mut cfg = loopback_cfg("x.dev", "t");
             tweak(&mut cfg.admin);
             assert!(err_of(&cfg).contains(what), "{what}");
         }
-        let mut cfg = Config::new("x.dev", "t");
+        let mut cfg = loopback_cfg("x.dev", "t");
         cfg.admin.login_per_min = 1001;
         assert!(err_of(&cfg).contains("login_per_min"));
         cfg.admin.login_per_min = 10;
@@ -1429,7 +1681,7 @@ default_max_tunnels = 7
     fn admin_emails_lowercased_on_load_and_unknown_key_rejected() {
         let dir = tempfile::tempdir().unwrap();
         let p = dir.path().join("c.toml");
-        let body = "domain = \"x.dev\"\ntokens_file = \"t\"\n[state]\ndir = \"/d\"\n[admin]\nenabled = true\ngoogle_client_id = \"g\"\ngoogle_client_secret_file = \"/s\"\nadmin_emails = [\"Bob@Example.COM\"]\n";
+        let body = "domain = \"x.dev\"\ncontrol_addr = \"127.0.0.1:4321\"\ntokens_file = \"t\"\n[state]\ndir = \"/d\"\n[admin]\nenabled = true\ngoogle_client_id = \"g\"\ngoogle_client_secret_file = \"/s\"\nadmin_emails = [\"Bob@Example.COM\"]\n";
         std::fs::write(&p, body).unwrap();
         let cfg = Config::load(&p).unwrap();
         assert_eq!(cfg.admin.admin_emails, ["bob@example.com"]);

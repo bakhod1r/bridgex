@@ -1,9 +1,10 @@
 //! Tunnel registry, port allocator and RAII cleanup guard.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::io;
 use std::net::IpAddr;
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
 
 use bridgex_proto::{
     random_subdomain, validate_cname, validate_subdomain, ErrorCode, Protocol, ServerMsg,
@@ -13,13 +14,17 @@ use dashmap::{mapref::entry::Entry, DashMap};
 use rand::{rngs::OsRng, RngCore};
 use tokio::net::TcpListener;
 use tokio::sync::{mpsc, Semaphore};
+use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 use crate::auth::UserId;
+use crate::ratelimit::IpCounter;
 use crate::tunnel::Tunnel;
 
 const MAX_BIND_ATTEMPTS: usize = 16;
 const MAX_RANDOM_HOST_ATTEMPTS: usize = 5;
+/// Upper bound on remembered name holds; the oldest are evicted beyond it.
+const MAX_HELD_NAMES: usize = 10_000;
 
 #[derive(Debug, thiserror::Error)]
 pub enum RegistryError {
@@ -27,10 +32,14 @@ pub enum RegistryError {
     TunnelLimit,
     #[error("hostname already in use")]
     HostTaken,
+    #[error("name is reserved")]
+    Reserved,
     #[error("invalid subdomain: {0}")]
     InvalidSubdomain(#[from] SubdomainError),
     #[error("custom hostname must not be inside {0}")]
     CnameInsideDomain(String),
+    #[error("hostname {0} is reserved")]
+    ReservedHost(String),
     #[error("tcp tunnels cannot request a hostname")]
     HostForTcp,
     #[error("no free ports")]
@@ -43,10 +52,11 @@ impl RegistryError {
     pub fn code(&self) -> ErrorCode {
         match self {
             Self::TunnelLimit => ErrorCode::TunnelLimit,
-            Self::HostTaken => ErrorCode::SubdomainTaken,
-            Self::InvalidSubdomain(_) | Self::CnameInsideDomain(_) | Self::HostForTcp => {
-                ErrorCode::SubdomainInvalid
-            }
+            Self::HostTaken | Self::Reserved => ErrorCode::SubdomainTaken,
+            Self::InvalidSubdomain(_)
+            | Self::CnameInsideDomain(_)
+            | Self::ReservedHost(_)
+            | Self::HostForTcp => ErrorCode::SubdomainInvalid,
             Self::NoPorts | Self::Io(_) => ErrorCode::Internal,
         }
     }
@@ -129,6 +139,21 @@ fn bind_leased(
     Err(RegistryError::NoPorts)
 }
 
+/// Per-user quotas the gate attaches to a registration. `None` = server default.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct UserLimits {
+    pub max_tunnels: Option<usize>,
+    /// Effective cap is `min(limits.conns_per_tunnel, value)`.
+    pub max_conns_per_tunnel: Option<usize>,
+    /// Public HTTP requests per minute per tunnel; `None` or `0` = off.
+    pub requests_per_min: Option<u32>,
+    /// May claim only names reserved for them.
+    pub reserved_only: bool,
+}
+
+/// Reserved subdomain label to owning `user_key`.
+pub type ReservedMap = std::collections::HashMap<String, String>;
+
 /// Which hostname a tunnel wants.
 #[derive(Debug, Clone)]
 pub enum HostRequest {
@@ -142,7 +167,10 @@ pub struct Registration<'a> {
     pub protocol: Protocol,
     pub host: HostRequest,
     pub control_tx: mpsc::Sender<ServerMsg>,
+    /// Peer IP of the control connection.
+    pub control_ip: IpAddr,
     pub parent: &'a CancellationToken,
+    pub limits: UserLimits,
 }
 
 /// Listeners bound for a new tunnel; the caller owns them and spawns the acceptors.
@@ -156,6 +184,8 @@ pub struct Listeners {
 /// Static registry settings.
 pub struct RegistryParams<'a> {
     pub domain: &'a str,
+    /// Console host; never usable as a tunnel host (the apex is always reserved too).
+    pub admin_host: &'a str,
     pub private_bind_ip: IpAddr,
     pub private_ports: Arc<PortAllocator>,
     pub public_bind_ip: IpAddr,
@@ -163,6 +193,11 @@ pub struct RegistryParams<'a> {
     pub tunnels_per_user: usize,
     pub conns_per_tunnel: usize,
     pub unpaired_per_tunnel: usize,
+    pub unpaired_per_ip: usize,
+    pub pair_control_only: bool,
+    pub conns_per_ip_per_tunnel: usize,
+    /// Seconds a released hostname stays reserved for its previous owner; `0` disables.
+    pub name_hold_secs: u64,
 }
 
 pub struct Registry {
@@ -172,11 +207,20 @@ pub struct Registry {
     private_ports: Arc<PortAllocator>,
     public_ports: Arc<PortAllocator>,
     domain: String,
+    admin_host: String,
     private_bind_ip: IpAddr,
     public_bind_ip: IpAddr,
     tunnels_per_user: usize,
     conns_per_tunnel: usize,
     unpaired_per_tunnel: usize,
+    unpaired_per_ip: usize,
+    pair_control_only: bool,
+    conns_per_ip_per_tunnel: usize,
+    name_hold: Duration,
+    /// Released hostname -> (previous owner, hold expiry).
+    held: Mutex<HashMap<String, (UserId, Instant)>>,
+    /// Admin-reserved subdomain labels (`reserved_subdomains`), swapped whole on refresh.
+    reserved: std::sync::RwLock<Arc<ReservedMap>>,
 }
 
 enum Resolved {
@@ -193,12 +237,54 @@ impl Registry {
             private_ports: p.private_ports,
             public_ports: p.public_ports,
             domain: p.domain.to_owned(),
+            admin_host: p.admin_host.to_owned(),
             private_bind_ip: p.private_bind_ip,
             public_bind_ip: p.public_bind_ip,
             tunnels_per_user: p.tunnels_per_user,
             conns_per_tunnel: p.conns_per_tunnel,
             unpaired_per_tunnel: p.unpaired_per_tunnel,
+            unpaired_per_ip: p.unpaired_per_ip,
+            pair_control_only: p.pair_control_only,
+            conns_per_ip_per_tunnel: p.conns_per_ip_per_tunnel,
+            name_hold: Duration::from_secs(p.name_hold_secs),
+            held: Mutex::new(HashMap::new()),
+            reserved: std::sync::RwLock::new(Arc::new(ReservedMap::new())),
         })
+    }
+
+    /// Replaces the reserved-name table (after an admin change or `SIGHUP`).
+    pub fn set_reserved(&self, map: ReservedMap) {
+        *self
+            .reserved
+            .write()
+            .unwrap_or_else(PoisonError::into_inner) = Arc::new(map);
+    }
+
+    fn reserved(&self) -> Arc<ReservedMap> {
+        Arc::clone(&self.reserved.read().unwrap_or_else(PoisonError::into_inner))
+    }
+
+    /// Every live tunnel.
+    pub fn list(&self) -> Vec<Arc<Tunnel>> {
+        self.by_id.iter().map(|e| Arc::clone(e.value())).collect()
+    }
+
+    pub fn get(&self, id: &str) -> Option<Arc<Tunnel>> {
+        self.by_id.get(id).map(|t| Arc::clone(&t))
+    }
+
+    /// Closes tunnel `id` and tells its client why. `false` when unknown or already kicked.
+    pub fn kick(&self, id: &str, reason: &str) -> bool {
+        self.get(id).is_some_and(|t| t.kick(reason))
+    }
+
+    /// Kicks every live tunnel of `user`; returns how many.
+    pub fn kick_user(&self, user: &str, reason: &str) -> usize {
+        self.list()
+            .into_iter()
+            .filter(|t| t.user.as_str() == user)
+            .filter(|t| t.kick(reason))
+            .count()
     }
 
     /// Tunnel serving `host` (already normalised), if any. Never holds a map lock on return.
@@ -219,25 +305,73 @@ impl Registry {
     }
 
     fn resolve(&self, req: &HostRequest) -> Result<Resolved, RegistryError> {
-        Ok(match req {
-            HostRequest::Random => Resolved::Random,
+        let fixed = match req {
+            HostRequest::Random => return Ok(Resolved::Random),
             HostRequest::Subdomain(s) => {
                 validate_subdomain(s)?;
-                Resolved::Fixed(format!("{s}.{}", self.domain))
+                format!("{s}.{}", self.domain)
             }
             HostRequest::Custom(h) => {
                 validate_cname(h)?;
                 if h == &self.domain || h.ends_with(&format!(".{}", self.domain)) {
                     return Err(RegistryError::CnameInsideDomain(self.domain.clone()));
                 }
-                Resolved::Fixed(h.clone())
+                h.clone()
             }
-        })
+        };
+        // The apex and the console host belong to the console, whatever the request looked like.
+        if fixed == self.domain || fixed == self.admin_host {
+            return Err(RegistryError::ReservedHost(fixed));
+        }
+        Ok(Resolved::Fixed(fixed))
     }
 
-    fn acquire_slot(self: &Arc<Self>, user: &UserId) -> Result<UserSlot, RegistryError> {
+    fn held_map(&self) -> std::sync::MutexGuard<'_, HashMap<String, (UserId, Instant)>> {
+        self.held.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// True if `host` is held for someone other than `user`. An expired hold is dropped.
+    fn held_for_other(&self, host: &str, user: &UserId) -> bool {
+        let mut held = self.held_map();
+        match held.get(host) {
+            Some((_, until)) if *until <= Instant::now() => {
+                held.remove(host);
+                false
+            }
+            Some((owner, _)) => owner != user,
+            None => false,
+        }
+    }
+
+    /// Reserve a just-released `host` for `user`, keeping the map bounded.
+    fn hold_name(&self, host: &str, user: &UserId) {
+        if self.name_hold.is_zero() {
+            return;
+        }
+        let now = Instant::now();
+        let mut held = self.held_map();
+        if held.len() >= MAX_HELD_NAMES && !held.contains_key(host) {
+            held.retain(|_, (_, until)| *until > now);
+            if held.len() >= MAX_HELD_NAMES {
+                let oldest = held
+                    .iter()
+                    .min_by_key(|(_, (_, until))| *until)
+                    .map(|(k, _)| k.clone());
+                if let Some(k) = oldest {
+                    held.remove(&k);
+                }
+            }
+        }
+        held.insert(host.to_owned(), (user.clone(), now + self.name_hold));
+    }
+
+    fn acquire_slot(
+        self: &Arc<Self>,
+        user: &UserId,
+        max: usize,
+    ) -> Result<UserSlot, RegistryError> {
         let mut count = self.per_user.entry(user.clone()).or_insert(0);
-        if *count >= self.tunnels_per_user {
+        if *count >= max {
             return Err(RegistryError::TunnelLimit);
         }
         *count += 1;
@@ -245,6 +379,26 @@ impl Registry {
             registry: Arc::clone(self),
             user: user.clone(),
         })
+    }
+
+    /// Reserved names: another user's name is refused; `reserved_only` users may claim only
+    /// their own. Only labels directly under the domain can be reserved.
+    fn check_reserved(
+        &self,
+        reserved: &ReservedMap,
+        host: &str,
+        req: &Registration<'_>,
+    ) -> Result<(), RegistryError> {
+        let label = host
+            .strip_suffix(&format!(".{}", self.domain))
+            .filter(|l| !l.contains('.'));
+        let owner = label.and_then(|l| reserved.get(l));
+        match owner {
+            Some(o) if o != req.user.as_str() => Err(RegistryError::Reserved),
+            Some(_) => Ok(()),
+            None if req.limits.reserved_only => Err(RegistryError::Reserved),
+            None => Ok(()),
+        }
     }
 
     /// Atomically claim a hostname (HTTP only), a user slot and the ports.
@@ -265,7 +419,18 @@ impl Registry {
         } else {
             self.resolve(&req.host)?
         };
-        let slot = self.acquire_slot(&req.user)?;
+        let reserved = self.reserved();
+        if !is_tcp {
+            match &resolved {
+                Resolved::Fixed(h) => self.check_reserved(&reserved, h, &req)?,
+                Resolved::Random if req.limits.reserved_only => {
+                    return Err(RegistryError::Reserved)
+                }
+                Resolved::Random => {}
+            }
+        }
+        let max = req.limits.max_tunnels.unwrap_or(self.tunnels_per_user);
+        let slot = self.acquire_slot(&req.user, max)?;
         let (lease, data) = bind_leased(&self.private_ports, self.private_bind_ip)?;
         let private_port = data.local_addr()?.port();
         let public = is_tcp
@@ -286,7 +451,13 @@ impl Registry {
         for _ in 0..attempts {
             let hostname = match &resolved {
                 Resolved::Fixed(h) => h.clone(),
-                Resolved::Random => format!("{}.{}", random_subdomain(), self.domain),
+                Resolved::Random => {
+                    let label = random_subdomain();
+                    if reserved.contains_key(&label) {
+                        continue;
+                    }
+                    format!("{label}.{}", self.domain)
+                }
             };
             let tunnel = Arc::new(Tunnel {
                 id: format!("{:016x}", OsRng.next_u64()),
@@ -297,12 +468,34 @@ impl Registry {
                 public_port,
                 control_tx: req.control_tx.clone(),
                 pending: DashMap::new(),
-                conn_limit: Arc::new(Semaphore::new(self.conns_per_tunnel)),
+                conn_limit: Arc::new(Semaphore::new(
+                    req.limits
+                        .max_conns_per_tunnel
+                        .map_or(self.conns_per_tunnel, |n| n.min(self.conns_per_tunnel)),
+                )),
+                control_ip: req.control_ip,
                 unpaired_limit: Arc::new(Semaphore::new(self.unpaired_per_tunnel)),
+                control_unpaired_limit: Arc::new(Semaphore::new(self.unpaired_per_tunnel)),
+                unpaired_per_ip: IpCounter::new(self.unpaired_per_ip),
+                pair_control_only: self.pair_control_only,
+                public_per_ip: IpCounter::new(self.conns_per_ip_per_tunnel),
                 cancel: req.parent.child_token(),
                 closed: CancellationToken::new(),
+                opened_at: std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX)),
+                stats: crate::tunnel::TunnelStats::default(),
+                request_limit: req
+                    .limits
+                    .requests_per_min
+                    .filter(|n| *n > 0)
+                    .map(crate::ratelimit::RequestBucket::new),
+                kick_reason: std::sync::OnceLock::new(),
             });
             if !is_tcp {
+                if self.held_for_other(&hostname, &req.user) {
+                    continue;
+                }
                 match self.by_host.entry(hostname) {
                     Entry::Vacant(v) => {
                         v.insert(Arc::clone(&tunnel));
@@ -317,6 +510,7 @@ impl Registry {
                 _slot: slot,
                 _lease: lease,
                 _public_lease: public_lease,
+                hold: !is_tcp && !matches!(resolved, Resolved::Random),
             };
             let listeners = Listeners {
                 data,
@@ -350,6 +544,8 @@ pub struct TunnelGuard {
     _slot: UserSlot,
     _lease: PortLease,
     _public_lease: Option<PortLease>,
+    /// Reserve the hostname for its owner on release (requested names only).
+    hold: bool,
 }
 
 impl TunnelGuard {
@@ -362,6 +558,10 @@ impl Drop for TunnelGuard {
     fn drop(&mut self) {
         let t = &self.tunnel;
         if t.protocol == Protocol::Http {
+            // Hold first so there is no window where the name is free and unheld.
+            if self.hold {
+                self.registry.hold_name(&t.hostname, &t.user);
+            }
             self.registry
                 .by_host
                 .remove_if(&t.hostname, |_, cur| Arc::ptr_eq(cur, t));
@@ -380,6 +580,7 @@ mod tests {
         let ip: IpAddr = "127.0.0.1".parse().unwrap();
         Registry::new(RegistryParams {
             domain: "t.dev",
+            admin_host: "console.example.net",
             private_bind_ip: ip,
             private_ports: PortAllocator::new(range.0, range.1),
             public_bind_ip: ip,
@@ -387,6 +588,10 @@ mod tests {
             tunnels_per_user: limit,
             conns_per_tunnel: 4,
             unpaired_per_tunnel: 8,
+            unpaired_per_ip: 8,
+            pair_control_only: false,
+            conns_per_ip_per_tunnel: 0,
+            name_hold_secs: 600,
         })
     }
 
@@ -396,7 +601,9 @@ mod tests {
             protocol: Protocol::Http,
             host,
             control_tx: mpsc::channel(4).0,
+            control_ip: "127.0.0.1".parse().unwrap(),
             parent,
+            limits: UserLimits::default(),
         }
     }
 
@@ -458,6 +665,7 @@ mod tests {
         let ip: IpAddr = "127.0.0.1".parse().unwrap();
         let r = Registry::new(RegistryParams {
             domain: "t.dev",
+            admin_host: "console.example.net",
             private_bind_ip: ip,
             private_ports: PortAllocator::new(0, 0),
             public_bind_ip: ip,
@@ -465,6 +673,10 @@ mod tests {
             tunnels_per_user: 2,
             conns_per_tunnel: 4,
             unpaired_per_tunnel: 8,
+            unpaired_per_ip: 8,
+            pair_control_only: false,
+            conns_per_ip_per_tunnel: 0,
+            name_hold_secs: 600,
         });
         let root = CancellationToken::new();
         let mut tcp = req("a", HostRequest::Random, &root);
@@ -503,10 +715,164 @@ mod tests {
             HostRequest::Subdomain("UP".into()),
             HostRequest::Custom("evil.t.dev".into()),
             HostRequest::Custom("t.dev".into()),
+            // The apex can never be registered, however it is spelled.
+            HostRequest::Subdomain(String::new()),
+            HostRequest::Subdomain("@".into()),
+            HostRequest::Subdomain(".".into()),
+            HostRequest::Subdomain("t".into()),
+            HostRequest::Custom("t.dev.".into()),
+            HostRequest::Custom("T.DEV".into()),
+            // The console host is reserved for the console.
+            HostRequest::Custom("console.example.net".into()),
         ] {
             let e = r.register(req("a", host, &root)).err().unwrap();
             assert_eq!(e.code(), ErrorCode::SubdomainInvalid);
         }
         assert_eq!(r.per_user.len(), 0);
+    }
+
+    #[tokio::test]
+    async fn apex_and_console_host_resolve_to_reserved_error() {
+        let r = reg(5, (0, 0));
+        let e = r
+            .resolve(&HostRequest::Custom("console.example.net".into()))
+            .err()
+            .unwrap();
+        assert!(matches!(e, RegistryError::ReservedHost(h) if h == "console.example.net"));
+        assert!(r.lookup_host("t.dev").is_none());
+        assert!(r.lookup_host("console.example.net").is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn held_name_refused_for_others_allowed_for_owner_and_expires() {
+        let r = reg(5, (0, 0));
+        let root = CancellationToken::new();
+        let sub = || HostRequest::Subdomain("pay".into());
+        let (g, l) = r.register(req("a", sub(), &root)).unwrap();
+        drop((g, l));
+        let e = r.register(req("b", sub(), &root)).err().unwrap();
+        assert!(matches!(e, RegistryError::HostTaken));
+        tokio::time::advance(Duration::from_secs(599)).await;
+        assert!(r.register(req("b", sub(), &root)).is_err());
+        // Owner reconnects immediately.
+        let (g, l) = r.register(req("a", sub(), &root)).unwrap();
+        drop((g, l));
+        tokio::time::advance(Duration::from_secs(601)).await;
+        r.register(req("b", sub(), &root)).unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn random_names_skip_held_names() {
+        let r = reg(5, (0, 0));
+        let root = CancellationToken::new();
+        let me = UserId::from("a");
+        // Hold every possible candidate the random generator could pick is infeasible;
+        // instead check the hold check itself and that a held random candidate is skipped.
+        r.hold_name("x.t.dev", &me);
+        assert!(r.held_for_other("x.t.dev", &UserId::from("b")));
+        assert!(!r.held_for_other("x.t.dev", &me));
+        let (g, _l) = r.register(req("b", HostRequest::Random, &root)).unwrap();
+        assert!(!g.tunnel().hostname.starts_with("x."));
+        // Random tunnels leave no hold behind.
+        let before = r.held_map().len();
+        drop(g);
+        assert_eq!(r.held_map().len(), before);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn zero_hold_disables_and_cap_evicts_oldest() {
+        let r = reg(5, (0, 0));
+        let a = UserId::from("a");
+        for i in 0..MAX_HELD_NAMES + 5 {
+            r.hold_name(&format!("n{i}.t.dev"), &a);
+            tokio::time::advance(Duration::from_millis(1)).await;
+        }
+        let held = r.held_map();
+        assert_eq!(held.len(), MAX_HELD_NAMES);
+        assert!(!held.contains_key("n0.t.dev"));
+        assert!(held.contains_key(&format!("n{}.t.dev", MAX_HELD_NAMES + 4)));
+        drop(held);
+        let mut p = reg(5, (0, 0));
+        Arc::get_mut(&mut p).unwrap().name_hold = Duration::ZERO;
+        p.hold_name("z.t.dev", &a);
+        assert!(p.held_map().is_empty());
+    }
+
+    #[tokio::test]
+    async fn reserved_names_and_reserved_only() {
+        let r = reg(5, (0, 0));
+        let root = CancellationToken::new();
+        r.set_reserved(ReservedMap::from([(
+            "pay".to_owned(),
+            "github:bob".to_owned(),
+        )]));
+        let e = r
+            .register(req(
+                "github:eve",
+                HostRequest::Subdomain("pay".into()),
+                &root,
+            ))
+            .err()
+            .unwrap();
+        assert!(matches!(e, RegistryError::Reserved));
+        assert_eq!(e.code(), ErrorCode::SubdomainTaken);
+        let (_g, _l) = r
+            .register(req(
+                "github:bob",
+                HostRequest::Subdomain("pay".into()),
+                &root,
+            ))
+            .unwrap();
+        let mut only = req(
+            "github:amy",
+            HostRequest::Subdomain("free-name".into()),
+            &root,
+        );
+        only.limits.reserved_only = true;
+        assert!(matches!(r.register(only), Err(RegistryError::Reserved)));
+        let mut rnd = req("github:amy", HostRequest::Random, &root);
+        rnd.limits.reserved_only = true;
+        assert!(matches!(r.register(rnd), Err(RegistryError::Reserved)));
+        r.set_reserved(ReservedMap::from([(
+            "mine-x".to_owned(),
+            "github:amy".to_owned(),
+        )]));
+        let mut own = req("github:amy", HostRequest::Subdomain("mine-x".into()), &root);
+        own.limits.reserved_only = true;
+        r.register(own).unwrap();
+        assert_eq!(r.per_user.len(), 1, "failed attempts leaked no slot");
+    }
+
+    #[tokio::test]
+    async fn per_user_limits_and_kick_api() {
+        let r = reg(5, (0, 0));
+        let root = CancellationToken::new();
+        let mut a = req("a", HostRequest::Random, &root);
+        a.limits = UserLimits {
+            max_tunnels: Some(1),
+            max_conns_per_tunnel: Some(2),
+            requests_per_min: Some(10),
+            reserved_only: false,
+        };
+        let (g, _l) = r.register(a).unwrap();
+        let t = Arc::clone(g.tunnel());
+        assert_eq!(t.conn_limit.available_permits(), 2);
+        assert!(t.request_limit.is_some());
+        let mut b = req("a", HostRequest::Random, &root);
+        b.limits.max_tunnels = Some(1);
+        assert!(matches!(r.register(b), Err(RegistryError::TunnelLimit)));
+        // A user cap above the default does not exceed conns_per_tunnel.
+        let mut c = req("c", HostRequest::Random, &root);
+        c.limits.max_conns_per_tunnel = Some(1000);
+        let (g2, _l2) = r.register(c).unwrap();
+        assert_eq!(g2.tunnel().conn_limit.available_permits(), 4);
+        assert_eq!(r.list().len(), 2);
+        assert!(r.get(&t.id).is_some() && r.get("nope").is_none());
+        assert!(!r.kick("nope", "x"));
+        assert!(r.kick(&t.id, "blocked"));
+        assert!(!r.kick(&t.id, "again"));
+        assert!(t.closed.is_cancelled());
+        assert_eq!(t.kick_reason.get().map(String::as_str), Some("blocked"));
+        assert_eq!(r.kick_user("c", "bye"), 1);
     }
 }

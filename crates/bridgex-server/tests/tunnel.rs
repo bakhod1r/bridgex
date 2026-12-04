@@ -25,7 +25,7 @@ async fn http_request_through_tunnel() {
 
 #[tokio::test]
 async fn fifty_concurrent_requests() {
-    let srv = spawn_server(|_| {}).await;
+    let srv = spawn_server(|c| c.limits.conns_per_ip_per_tunnel = 0).await;
     let local = spawn_http_hello().await;
     let (c, o) = open(srv.control, None, TOKEN).await.unwrap();
     let host = o.hostname.clone();

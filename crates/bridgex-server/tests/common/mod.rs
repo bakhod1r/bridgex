@@ -21,7 +21,7 @@ use tokio_rustls::TlsConnector;
 use tokio_util::sync::CancellationToken;
 
 pub const DOMAIN: &str = "test.local";
-pub const TOKEN: &str = "secret";
+pub const TOKEN: &str = "test-token-not-secret";
 pub const T: Duration = Duration::from_secs(10);
 
 pub struct TestServer {

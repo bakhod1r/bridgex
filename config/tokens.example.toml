@@ -1,4 +1,8 @@
-# token_sha256 = sha256 hex of the token, e.g. `printf %s secret | shasum -a 256`
+# Copy to tokens.toml (not committed; the server refuses to start while the placeholder below remains).
+# Generate a token and its hash:
+#   TOKEN=$(openssl rand -hex 24); echo "token: $TOKEN"
+#   printf %s "$TOKEN" | shasum -a 256     # paste the hex as token_sha256
+# Keep the file private: chmod 600 tokens.toml
 [[user]]
 id = "alice"
-token_sha256 = "2bb80d537b1da3e38bd30361aa855686bde0eacd7162fef6a25fe97bf527a25b"
+token_sha256 = "REPLACE_WITH_SHA256_OF_YOUR_TOKEN"

@@ -11,6 +11,8 @@ use prometheus::IntCounter;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::time::sleep;
 
+use crate::reqlog::{ConnStats, StatusTap};
+
 /// Wraps the public side of a splice: counts bytes in both directions into the global
 /// counters and bumps a per-connection activity counter read by [`idle_watch`].
 pub struct Metered<S> {
@@ -18,9 +20,18 @@ pub struct Metered<S> {
     activity: Arc<AtomicU64>,
     bytes_in: IntCounter,
     bytes_out: IntCounter,
+    /// Per-connection log counters; `None` (the default) without `[state]`.
+    stats: Option<(Arc<ConnStats>, Option<StatusTap>)>,
 }
 
 impl<S> Metered<S> {
+    /// Also feed `stats` (bytes, first write, and with `tap_status` the response status).
+    #[must_use]
+    pub fn with_stats(mut self, stats: Arc<ConnStats>, tap_status: bool) -> Self {
+        self.stats = Some((stats, tap_status.then(StatusTap::default)));
+        self
+    }
+
     pub fn new(
         inner: S,
         activity: Arc<AtomicU64>,
@@ -32,6 +43,7 @@ impl<S> Metered<S> {
             activity,
             bytes_in,
             bytes_out,
+            stats: None,
         }
     }
 }
@@ -49,6 +61,9 @@ impl<S: AsyncRead + Unpin> AsyncRead for Metered<S> {
             if n > 0 {
                 self.bytes_in.inc_by(n);
                 self.activity.fetch_add(n, Ordering::Relaxed);
+                if let Some((st, _)) = &self.stats {
+                    st.bytes_in.fetch_add(n, Ordering::Relaxed);
+                }
             }
         }
         res
@@ -66,6 +81,13 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for Metered<S> {
             if *n > 0 {
                 self.bytes_out.inc_by(*n as u64);
                 self.activity.fetch_add(*n as u64, Ordering::Relaxed);
+                if let Some((st, tap)) = &mut self.stats {
+                    st.bytes_out.fetch_add(*n as u64, Ordering::Relaxed);
+                    let _ = st.first_write.get_or_init(std::time::Instant::now);
+                    if let Some(code) = tap.as_mut().and_then(|t| t.feed(&data[..*n])) {
+                        st.status.store(code, Ordering::Relaxed);
+                    }
+                }
             }
         }
         res

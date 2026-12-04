@@ -1,3 +1,7 @@
 #!/bin/bash
-# Forced command for the CD key (authorized_keys): only the version tag is accepted.
-exec sudo /usr/local/sbin/bridgex-deploy "${SSH_ORIGINAL_COMMAND:-}"
+# Forced command for the CD key (authorized_keys): only a validated version tag is accepted.
+# authorized_keys: restrict,command="/usr/local/sbin/bridgex-deploy-ssh" ssh-ed25519 AAAA... cd
+set -euo pipefail
+tag="${SSH_ORIGINAL_COMMAND:-}"
+[[ "$tag" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9.]+)?$ ]] || { echo "invalid tag" >&2; exit 2; }
+exec sudo /usr/local/sbin/bridgex-deploy "$tag"

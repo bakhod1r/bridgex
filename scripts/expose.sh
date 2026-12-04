@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # Expose a local port on <name>.bridgex.com with the request tracker UI.
 # Usage: scripts/expose.sh <local-port> <subdomain> [--no-track]
+# The tracker UI stays on loopback (http://127.0.0.1:4040): it shows captured traffic, so it is
+# never published. Use --no-track to skip the inspector.
 #   scripts/expose.sh 5174 panel      # tracker UI: http://127.0.0.1:4040
 set -euo pipefail
 port="${1:?usage: expose.sh <local-port> <subdomain> [--no-track]}"
@@ -26,11 +28,7 @@ fi
 
 "$bin/bridgex-debug" inspect --upstream "127.0.0.1:$port" --listen "127.0.0.1:$proxy" --ui 127.0.0.1:4040 &
 insp=$!
-# The tracker UI is also published at https://inspect.bridgex.com (nginx basic auth,
-# login in deploy/.tracker-login.local) because it shows captured traffic.
-"$bin/bridgex" http 4040 -s inspect &
-ui=$!
-trap 'kill "$insp" "$ui" 2>/dev/null || true' EXIT INT TERM
+trap 'kill "$insp" 2>/dev/null || true' EXIT INT TERM
 sleep 1
-echo "tracker UI: http://127.0.0.1:4040 and https://inspect.bridgex.com   public: https://$name.bridgex.com"
+echo "tracker UI (local only): http://127.0.0.1:4040   public: https://$name.bridgex.com"
 "$bin/bridgex" http "$proxy" -s "$name"

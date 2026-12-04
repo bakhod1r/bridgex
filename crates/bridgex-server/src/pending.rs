@@ -12,16 +12,39 @@ use tokio::time::{sleep, timeout, Instant};
 use tokio_util::sync::CancellationToken;
 
 use crate::metrics::{GaugeGuard, Metrics, PublicResult};
+use crate::ratelimit::IpGuard;
+use crate::reqlog::ReqLog;
 use crate::tls::PublicStream;
 use crate::tunnel::Tunnel;
 use crate::Shared;
+
+/// Everything a public connection holds until its splice ends.
+pub struct ConnPermit {
+    _tunnel: OwnedSemaphorePermit,
+    _global: Option<OwnedSemaphorePermit>,
+    _ip: Option<IpGuard>,
+}
+
+impl ConnPermit {
+    pub fn new(
+        tunnel: OwnedSemaphorePermit,
+        global: Option<OwnedSemaphorePermit>,
+        ip: Option<IpGuard>,
+    ) -> Self {
+        Self {
+            _tunnel: tunnel,
+            _global: global,
+            _ip: ip,
+        }
+    }
+}
 
 pub struct PendingConn {
     pub socket: PublicStream,
     /// Bytes already read from the public socket (HTTP head and any body prefix).
     pub prefix: Bytes,
     /// Held until the spliced connection ends; bounds concurrent conns per tunnel.
-    pub permit: OwnedSemaphorePermit,
+    pub permit: ConnPermit,
     /// Cancelled when the conn is paired or removed, stopping its reaper.
     pub done: CancellationToken,
     /// Sent to the public side if nobody pairs in time.
@@ -30,6 +53,8 @@ pub struct PendingConn {
     pub created: Instant,
     /// Keeps `bridgex_pending_conns` accurate on every exit path.
     pub gauge: GaugeGuard,
+    /// Pending request-log row; `None` without `[state]`. Emits on drop if never finished.
+    pub meta: Option<Box<ReqLog>>,
 }
 
 impl PendingConn {
@@ -38,7 +63,7 @@ impl PendingConn {
         tunnel: &Tunnel,
         socket: PublicStream,
         prefix: Bytes,
-        permit: OwnedSemaphorePermit,
+        permit: ConnPermit,
         timeout_response: Option<Bytes>,
         metrics: &Metrics,
     ) -> Self {
@@ -50,6 +75,7 @@ impl PendingConn {
             timeout_response,
             created: Instant::now(),
             gauge: metrics.track_pending(),
+            meta: None,
         }
     }
 }
@@ -103,6 +129,9 @@ fn spawn_reaper(
                 if let Some((_, mut p)) = tunnel.pending.remove(&id) {
                     tracing::debug!(tunnel = %tunnel.id, conn_id = id, "pending connection timed out");
                     metrics.public_conn(tunnel.protocol, PublicResult::Timeout);
+                    if let Some(m) = p.meta.take() {
+                        m.reject("timeout", p.timeout_response.is_some().then_some(504));
+                    }
                     if let Some(resp) = p.timeout_response.take() {
                         let _ = timeout(Duration::from_secs(2), async {
                             p.socket.write_all(&resp).await?;

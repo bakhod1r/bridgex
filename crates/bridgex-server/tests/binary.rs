@@ -23,7 +23,7 @@ fn write_config(dir: &Path) -> std::path::PathBuf {
     std::fs::write(
         &cfg,
         format!(
-            "domain = \"example.test\"\ntokens_file = \"{}\"\nhttp_addr = \"{}\"\nprivate_bind_ip = \"127.0.0.1\"\nprivate_port_range = [0, 0]\npublic_bind_ip = \"127.0.0.1\"\npublic_tcp_port_range = [0, 0]\n",
+            "domain = \"example.test\"\ncontrol_addr = \"127.0.0.1:4321\"\ntokens_file = \"{}\"\nhttp_addr = \"{}\"\nprivate_bind_ip = \"127.0.0.1\"\nprivate_port_range = [0, 0]\npublic_bind_ip = \"127.0.0.1\"\npublic_tcp_port_range = [0, 0]\n",
             tokens.display(),
             free_addr()
         ),

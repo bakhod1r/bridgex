@@ -177,7 +177,8 @@ mod tests {
         }
         for (id, exp) in [(b"a", NOW - 1), (b"b", NOW + 1)] {
             conn.execute(
-                "INSERT INTO admin_sessions VALUES (?1,'l',x'00',0,0,?2,NULL,NULL)",
+                "INSERT INTO admin_sessions (id_sha256, identity, csrf_sha256, created_at, last_seen_at, expires_at) \
+                 VALUES (?1,'l',x'00',0,0,?2)",
                 params![id.to_vec(), exp],
             )
             .unwrap();
@@ -196,6 +197,7 @@ mod tests {
         }
         audit::append(
             conn,
+            None,
             0,
             &AuditEntry {
                 actor: "system",
@@ -234,7 +236,7 @@ mod tests {
         assert_eq!(count(&conn, "usage_minute"), 1);
         assert_eq!(count(&conn, "ip_blocks"), 2);
         assert_eq!(count(&conn, "audit_log"), 1);
-        assert!(audit::verify_chain(&conn).unwrap().ok());
+        assert!(audit::verify_chain(&conn, None).unwrap().ok());
     }
 
     #[test]

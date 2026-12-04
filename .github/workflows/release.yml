@@ -11,11 +11,11 @@ jobs:
   test:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
+          toolchain: stable
           components: rustfmt, clippy
-      - uses: Swatinem/rust-cache@v2
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo test --workspace
@@ -34,13 +34,11 @@ jobs:
           - { target: aarch64-apple-darwin, os: macos-latest, cross: false, client_only: false }
           - { target: x86_64-pc-windows-msvc, os: windows-latest, cross: false, client_only: true }
     steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
+          toolchain: stable
           targets: ${{ matrix.target }}
-      - uses: Swatinem/rust-cache@v2
-        with:
-          key: ${{ matrix.target }}
       - name: Install musl tools
         if: matrix.target == 'x86_64-unknown-linux-musl'
         run: sudo apt-get update && sudo apt-get install -y musl-tools
@@ -81,35 +79,100 @@ jobs:
             7z a "$name.zip" "$name" > /dev/null
             echo "ASSET=$name.zip" >> "$GITHUB_ENV"
           fi
-      - uses: actions/upload-artifact@v7
+      - name: Sign release archive (minisign, optional)
+        shell: bash
+        env:
+          MINISIGN_SECRET_KEY: ${{ secrets.MINISIGN_SECRET_KEY }}
+        run: |
+          if [ -z "$MINISIGN_SECRET_KEY" ]; then
+            echo "::notice::MINISIGN_SECRET_KEY not set: skipping minisign signing (see README, Verifying releases)"
+            exit 0
+          fi
+          if ! command -v minisign >/dev/null; then
+            case "$RUNNER_OS" in
+              Linux) sudo apt-get update && sudo apt-get install -y minisign ;;
+              macOS) brew install minisign ;;
+              Windows) choco install minisign -y --no-progress && export PATH="$PATH:/c/ProgramData/chocolatey/bin" ;;
+            esac
+          fi
+          umask 077
+          printf '%s\n' "$MINISIGN_SECRET_KEY" > "$RUNNER_TEMP/minisign.key"
+          # key must be generated without a password (minisign -G -W); see README
+          minisign -S -s "$RUNNER_TEMP/minisign.key" -m "$ASSET" -x "$ASSET.minisig" < /dev/null
+          if [ "${{ matrix.target }}" = x86_64-unknown-linux-musl ]; then
+            minisign -S -s "$RUNNER_TEMP/minisign.key" -m "bridgex-${{ matrix.target }}/bridgex-server" -x bridgex-server.minisig < /dev/null
+            # the deploy job streams bridgex-server + its signature; re-pack so the signature is inside the tarball
+            cp bridgex-server.minisig "bridgex-${{ matrix.target }}/"
+            tar czf "$ASSET" "bridgex-${{ matrix.target }}"
+            minisign -S -s "$RUNNER_TEMP/minisign.key" -m "$ASSET" -x "$ASSET.minisig" < /dev/null
+          fi
+          rm -f "$RUNNER_TEMP/minisign.key"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: ${{ matrix.target }}
-          path: ${{ env.ASSET }}
+          path: |
+            ${{ env.ASSET }}
+            ${{ env.ASSET }}.minisig
           if-no-files-found: error
 
   checksums:
     needs: build
     runs-on: ubuntu-latest
+    permissions:
+      contents: write   # softprops/action-gh-release creates the release and uploads assets
     steps:
-      - uses: actions/download-artifact@v8
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           path: dist
           merge-multiple: true
       - name: SHA256SUMS
         working-directory: dist
-        run: sha256sum bridgex-* > SHA256SUMS && cat SHA256SUMS
-      - uses: actions/upload-artifact@v7
+        run: sha256sum bridgex-* | grep -v '\.minisig$' > SHA256SUMS && cat SHA256SUMS
+      - name: Sign SHA256SUMS (minisign, optional)
+        env:
+          MINISIGN_SECRET_KEY: ${{ secrets.MINISIGN_SECRET_KEY }}
+        run: |
+          if [ -z "$MINISIGN_SECRET_KEY" ]; then
+            echo "::notice::MINISIGN_SECRET_KEY not set: SHA256SUMS is NOT signed (see README, Verifying releases)"
+            exit 0
+          fi
+          sudo apt-get update && sudo apt-get install -y minisign
+          umask 077
+          printf '%s\n' "$MINISIGN_SECRET_KEY" > "$RUNNER_TEMP/minisign.key"
+          minisign -S -s "$RUNNER_TEMP/minisign.key" -m dist/SHA256SUMS -x dist/SHA256SUMS.minisig < /dev/null
+          rm -f "$RUNNER_TEMP/minisign.key"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: SHA256SUMS
-          path: dist/SHA256SUMS
+          path: dist/SHA256SUMS*
       - name: Publish GitHub release
         if: startsWith(github.ref, 'refs/tags/v')
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         with:
           files: dist/*
           generate_release_notes: true
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  # Build provenance (SLSA) for the release archives. Only this job gets id-token/attestations write.
+  attest:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          path: dist
+          merge-multiple: true
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4
+        with:
+          subject-path: |
+            dist/bridgex-*.tar.gz
+            dist/bridgex-*.zip
 
   docker:
     needs: test
@@ -118,17 +181,17 @@ jobs:
       contents: read
       packages: write
     steps:
-      - uses: actions/checkout@v7
-      - uses: docker/setup-qemu-action@v4
-      - uses: docker/setup-buildx-action@v4
-      - uses: docker/login-action@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
         if: startsWith(github.ref, 'refs/tags/v')
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
       - id: meta
-        uses: docker/metadata-action@v6
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6
         with:
           images: ghcr.io/bakhod1r/bridgex-server
           tags: |
@@ -136,15 +199,14 @@ jobs:
             type=semver,pattern={{major}}.{{minor}}
             type=raw,value=latest,enable=${{ startsWith(github.ref, 'refs/tags/v') }}
             type=sha,enable=${{ !startsWith(github.ref, 'refs/tags/v') }}
-      - uses: docker/build-push-action@v7
+      - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
         with:
           context: .
           platforms: linux/amd64,linux/arm64
           push: ${{ startsWith(github.ref, 'refs/tags/v') }}
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+          no-cache: true
 
   # CD: runs only for v* tags. Streams the static server binary over SSH to a forced-command key
   # that can only run /usr/local/sbin/bridgex-deploy (installs a release, restarts the systemd unit,
@@ -158,7 +220,7 @@ jobs:
       contents: read
     concurrency: { group: deploy-production, cancel-in-progress: false }
     steps:
-      - uses: actions/download-artifact@v8
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: x86_64-unknown-linux-musl
           path: artifact
@@ -173,7 +235,10 @@ jobs:
           version="${GITHUB_REF_NAME#v}"
           mkdir pkg && tar -xzf artifact/bridgex-x86_64-unknown-linux-musl.tar.gz -C pkg --strip-components=1
           test -x pkg/bridgex-server
-          tar -czf - -C pkg bridgex-server | ssh -i ~/.ssh/deploy_key -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes \
+          [ -f pkg/bridgex-server.minisig ] || echo "::notice::no bridgex-server.minisig in archive (unsigned release)"
+          files=(bridgex-server)
+          if [ -f pkg/bridgex-server.minisig ]; then files+=(bridgex-server.minisig); fi
+          tar -czf - -C pkg "${files[@]}" | ssh -i ~/.ssh/deploy_key -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes \
             "${{ secrets.DEPLOY_USER }}@${{ secrets.DEPLOY_HOST }}" "$version"
       - name: Smoke test
         run: |
@@ -188,8 +253,8 @@ jobs:
     runs-on: ubuntu-latest
     continue-on-error: true   # stays green until the tap repo and TAP_TOKEN exist
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           repository: bakhod1r/homebrew-bridgex
           token: ${{ secrets.TAP_TOKEN }}

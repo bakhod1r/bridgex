@@ -65,6 +65,9 @@ fn build_config(args: Args) -> anyhow::Result<bridgex_server::Config> {
         cfg.tokens_file = v;
     }
     cfg.validate().context("validating config")?;
+    for w in cfg.warnings() {
+        tracing::warn!("{w}");
+    }
     Ok(cfg)
 }
 
@@ -114,7 +117,7 @@ mod tests {
         let tokens = dir.join("tokens.toml");
         std::fs::write(
             &tokens,
-            "[[user]]\nid = \"alice\"\ntoken_sha256 = \"2bb80d537b1da3e38bd30361aa855686bde0eacd7162fef6a25fe97bf527a25b\"\n",
+            "[[user]]\nid = \"alice\"\ntoken_sha256 = \"4c5dc9b7708905f77f5e5d16316b5dfb425e68cb326dcd55a860e90a7707031e\"\n",
         )
         .unwrap();
         let cfg = dir.join("server.toml");

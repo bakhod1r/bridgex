@@ -8,13 +8,18 @@ use std::time::Duration;
 use bytes::{Bytes, BytesMut};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::OwnedSemaphorePermit;
 use tokio::time::{sleep, timeout};
 use tokio_rustls::TlsAcceptor;
 
 use crate::cidr::Cidr;
 use crate::metrics::PublicResult;
-use crate::pending::{self, PendingConn};
+use crate::pending::{self, ConnPermit, PendingConn};
+use crate::reqlog::ReqLog;
+use crate::store::users::BlockScope;
+use crate::store::writer::RequestKind;
 use crate::tls::PublicStream;
+use crate::tunnel::Tunnel;
 use crate::Shared;
 use bridgex_proto::Protocol;
 
@@ -60,13 +65,19 @@ pub struct Head {
     pub target: String,
     /// `Host` value exactly as sent (for `X-Forwarded-Host`).
     pub raw_host: String,
+    /// Request method, <= 16 chars. Empty unless captured (`read_head_capture`).
+    pub method: String,
+    /// Sanitized target path: no query, no fragment, printable ASCII, <= 512 chars.
+    pub path: String,
+    /// `User-Agent`, printable ASCII, <= 256 chars.
+    pub user_agent: Option<String>,
     /// Length of the head (through the blank line) at the start of `bytes`.
     pub head_len: usize,
     /// Everything read so far (head plus any body bytes), to be replayed to the tunnel.
     pub bytes: Bytes,
 }
 
-fn normalise_host(raw: &[u8]) -> Result<String, HeadError> {
+pub(crate) fn normalise_host(raw: &[u8]) -> Result<String, HeadError> {
     let s = std::str::from_utf8(raw)
         .map_err(|_| HeadError::InvalidHost)?
         .trim();
@@ -85,8 +96,43 @@ fn normalise_host(raw: &[u8]) -> Result<String, HeadError> {
     Ok(name)
 }
 
+const MAX_PATH: usize = 512;
+const MAX_UA: usize = 256;
+const MAX_METHOD: usize = 16;
+
+/// Printable ASCII only, anything else becomes `_`, at most `max` characters.
+fn printable(s: &str, max: usize) -> String {
+    s.chars()
+        .take(max)
+        .map(|c| if (' '..='~').contains(&c) { c } else { '_' })
+        .collect()
+}
+
+/// Loggable form of a request target: origin-form path, or the path of an absolute-form
+/// target; `*` stays `*`. Query and fragment are cut off before anything else happens.
+pub(crate) fn sanitize_path(target: &str) -> String {
+    let t = target.split(['?', '#']).next().unwrap_or("");
+    let t = if t.starts_with('/') || t == "*" {
+        t
+    } else if let Some((_, rest)) = t.split_once("://") {
+        rest.find('/').map_or("/", |i| &rest[i..])
+    } else {
+        t
+    };
+    printable(t, MAX_PATH)
+}
+
+pub(crate) fn sanitize_ua(raw: &[u8]) -> Option<String> {
+    let s = printable(&String::from_utf8_lossy(raw), MAX_UA);
+    let s = s.trim();
+    (!s.is_empty()).then(|| s.to_owned())
+}
+
 #[derive(Debug)]
 struct Parsed {
+    method: String,
+    path: String,
+    user_agent: Option<String>,
     host: String,
     raw_host: String,
     target: String,
@@ -94,13 +140,27 @@ struct Parsed {
 }
 
 /// `Ok(None)` means more bytes are needed.
+#[cfg(test)]
 fn parse_head(buf: &[u8], max: usize) -> Result<Option<Parsed>, HeadError> {
+    parse_head_capture(buf, max, true)
+}
+
+/// With `capture` false (no `[state]`) method, path and user agent are not copied at all.
+fn parse_head_capture(buf: &[u8], max: usize, capture: bool) -> Result<Option<Parsed>, HeadError> {
     let mut headers = [httparse::EMPTY_HEADER; MAX_HEADERS];
     let mut req = httparse::Request::new(&mut headers);
     match req.parse(buf) {
         Ok(httparse::Status::Partial) => Ok(None),
         Ok(httparse::Status::Complete(n)) if n > max => Err(HeadError::TooLarge),
         Ok(httparse::Status::Complete(head_len)) => {
+            // Bare-LF line endings would let rewritten lines land in the body; refuse them.
+            let h = &buf[..head_len];
+            if h.iter()
+                .enumerate()
+                .any(|(i, &b)| b == b'\n' && (i == 0 || h[i - 1] != b'\r'))
+            {
+                return Err(HeadError::Malformed);
+            }
             let mut hosts = req
                 .headers
                 .iter()
@@ -111,8 +171,23 @@ fn parse_head(buf: &[u8], max: usize) -> Result<Option<Parsed>, HeadError> {
             }
             let target = req.path.unwrap_or("/").to_owned();
             let raw_host = String::from_utf8_lossy(host.value).trim().to_owned();
+            let (method, path, user_agent) = if capture {
+                (
+                    printable(req.method.unwrap_or(""), MAX_METHOD),
+                    sanitize_path(&target),
+                    req.headers
+                        .iter()
+                        .find(|h| h.name.eq_ignore_ascii_case("user-agent"))
+                        .and_then(|h| sanitize_ua(h.value)),
+                )
+            } else {
+                (String::new(), String::new(), None)
+            };
             normalise_host(host.value).map(|h| {
                 Some(Parsed {
+                    method,
+                    path,
+                    user_agent,
                     host: h,
                     raw_host,
                     target,
@@ -128,10 +203,22 @@ fn parse_head(buf: &[u8], max: usize) -> Result<Option<Parsed>, HeadError> {
 /// Read until the head is complete. Cancel-safe (state lives in the local buffer only, and
 /// dropping the future drops the connection's progress by design).
 pub async fn read_head<R: AsyncRead + Unpin>(r: &mut R, max: usize) -> Result<Head, HeadError> {
+    read_head_capture(r, max, true).await
+}
+
+/// [`read_head`] that copies method, path and user agent only when `capture` is set.
+pub async fn read_head_capture<R: AsyncRead + Unpin>(
+    r: &mut R,
+    max: usize,
+    capture: bool,
+) -> Result<Head, HeadError> {
     let mut buf = BytesMut::with_capacity(1024);
     loop {
-        if let Some(p) = parse_head(&buf, max)? {
+        if let Some(p) = parse_head_capture(&buf, max, capture)? {
             return Ok(Head {
+                method: p.method,
+                path: p.path,
+                user_agent: p.user_agent,
                 host: p.host,
                 target: p.target,
                 raw_host: p.raw_host,
@@ -218,7 +305,7 @@ fn wants_upgrade(lines: &[u8]) -> bool {
 }
 
 /// Right-most hop of `chain` (peer last) that is not a trusted proxy; `peer` if none parses.
-fn visitor_ip(chain: &[String], peer: IpAddr, proxies: &[Cidr]) -> IpAddr {
+pub(crate) fn visitor_ip(chain: &[String], peer: IpAddr, proxies: &[Cidr]) -> IpAddr {
     for hop in chain.iter().flat_map(|v| v.split(',')).rev() {
         let Ok(ip) = hop.trim().parse::<IpAddr>() else {
             break;
@@ -237,8 +324,9 @@ fn visitor_ip(chain: &[String], peer: IpAddr, proxies: &[Cidr]) -> IpAddr {
 /// the peer address is appended to the `X-Forwarded-For` chain and the proxy's `Proto`/`Host`
 /// win over what this listener saw.
 ///
-/// For a trusted peer the head also gets `Connection: close` (unless it is an upgrade), so a
-/// proxy can never reuse one spliced connection for requests that belong to other tunnels.
+/// Whenever the head is rewritten it also gets `Connection: close` (unless it is an upgrade), so
+/// no pipelined or keep-alive follow-up request can reach the app without the same rewrite, and
+/// a proxy can never reuse one spliced connection for requests that belong to other tunnels.
 fn rewrite_head(
     head: &Head,
     peer: IpAddr,
@@ -254,10 +342,9 @@ fn rewrite_head(
         };
     }
     let (h, rest) = head.bytes.split_at(head.head_len);
-    // `h` ends with the blank line; httparse guarantees a well-formed head with CRLF endings
-    // (a bare-LF head would simply be passed through with our lines appended before the end).
+    // `h` ends with the blank line; `parse_head` rejects bare-LF heads, so CRLF is guaranteed.
     let body_start = h.strip_suffix(b"\r\n").unwrap_or(h);
-    let force_close = trusted && !wants_upgrade(body_start);
+    let force_close = !wants_upgrade(body_start);
     let mut out = Vec::with_capacity(h.len() + 128 + rest.len());
     let mut prior = Upstream::default();
     for (i, line) in body_start.split_inclusive(|&b| b == b'\n').enumerate() {
@@ -335,6 +422,27 @@ pub(crate) fn gateway_timeout() -> Bytes {
     )
 }
 
+/// Log a request that was rejected before any head was read (host unknown).
+fn bare_reject(sh: &Shared, peer: IpAddr, outcome: &'static str, status: u16) {
+    if let Some(l) = ReqLog::new(sh, RequestKind::Http, "", peer, None, None) {
+        l.reject(outcome, Some(status));
+    }
+}
+
+/// Log a request answered by the listener itself (404, 429, 503) after its head was read.
+fn head_reject(
+    sh: &Shared,
+    head: &Head,
+    ip: IpAddr,
+    tunnel: Option<&Tunnel>,
+    outcome: &'static str,
+    status: u16,
+) {
+    if let Some(l) = ReqLog::new(sh, RequestKind::Http, &head.host, ip, tunnel, Some(head)) {
+        l.reject(outcome, Some(status));
+    }
+}
+
 /// Write an error response, then close politely so the peer reads it instead of seeing a reset.
 async fn reject(mut sock: PublicStream, resp: &[u8]) {
     let _ = timeout(WRITE_TIMEOUT, async {
@@ -385,8 +493,23 @@ pub(crate) async fn accept_loop(listener: TcpListener, sh: Arc<Shared>, tls: Opt
             () = sh.shutdown.cancelled() => return,
             res = listener.accept() => match res {
                 Ok((sock, peer)) => {
+                    if sh.ip_blocked(peer.ip(), BlockScope::Public) {
+                        sh.metrics.public_conn(Protocol::Http, PublicResult::Rejected);
+                        continue;
+                    }
+                    // Global cap before any handshake or allocation: excess is closed.
+                    let global = match &sh.public_limit {
+                        Some(l) => match Arc::clone(l).try_acquire_owned() {
+                            Ok(p) => Some(p),
+                            Err(_) => {
+                                sh.metrics.public_conn(Protocol::Http, PublicResult::Limited);
+                                continue;
+                            }
+                        },
+                        None => None,
+                    };
                     let (sh2, tls2) = (Arc::clone(&sh), tls.clone());
-                    sh.tracker.spawn(handle(sock, peer, sh2, tls2));
+                    sh.tracker.spawn(handle(sock, peer, sh2, tls2, global));
                 }
                 Err(e) => {
                     tracing::warn!(error = %e, "http accept failed");
@@ -397,7 +520,13 @@ pub(crate) async fn accept_loop(listener: TcpListener, sh: Arc<Shared>, tls: Opt
     }
 }
 
-async fn handle(sock: TcpStream, peer: SocketAddr, sh: Arc<Shared>, tls: Option<TlsAcceptor>) {
+async fn handle(
+    sock: TcpStream,
+    peer: SocketAddr,
+    sh: Arc<Shared>,
+    tls: Option<TlsAcceptor>,
+    global: Option<OwnedSemaphorePermit>,
+) {
     let limits = &sh.cfg.limits;
     // Best effort: a failure here only costs latency.
     let _ = sock.set_nodelay(true);
@@ -408,15 +537,17 @@ async fn handle(sock: TcpStream, peer: SocketAddr, sh: Arc<Shared>, tls: Option<
         },
         None => PublicStream::Plain(sock),
     };
+    let capture = sh.events.is_some();
     let head = match timeout(
         limits.http_head_timeout(),
-        read_head(&mut sock, limits.http_head_max_bytes),
+        read_head_capture(&mut sock, limits.http_head_max_bytes, capture),
     )
     .await
     {
         Err(_) => {
             sh.metrics
                 .public_conn(Protocol::Http, PublicResult::Rejected);
+            bare_reject(&sh, peer.ip(), "timeout", 408);
             return reject(sock, &response(408, "Request Timeout", "<h1>408</h1>", "")).await;
         }
         Ok(Err(HeadError::Eof | HeadError::Io(_))) => return,
@@ -424,6 +555,7 @@ async fn handle(sock: TcpStream, peer: SocketAddr, sh: Arc<Shared>, tls: Option<
             let (code, reason) = e.status();
             sh.metrics
                 .public_conn(Protocol::Http, PublicResult::Rejected);
+            bare_reject(&sh, peer.ip(), "rejected", code);
             let body = format!("<h1>{code}</h1><p>{e}</p>");
             return reject(sock, &response(code, reason, &body, "")).await;
         }
@@ -437,6 +569,7 @@ async fn handle(sock: TcpStream, peer: SocketAddr, sh: Arc<Shared>, tls: Option<
     if sh.shutdown.is_cancelled() {
         sh.metrics
             .public_conn(Protocol::Http, PublicResult::Rejected);
+        head_reject(&sh, &head, peer.ip(), None, "rejected", 503);
         let r = response(
             503,
             "Service Unavailable",
@@ -446,14 +579,67 @@ async fn handle(sock: TcpStream, peer: SocketAddr, sh: Arc<Shared>, tls: Option<
         return reject(sock, &r).await;
     }
 
+    if sh.cfg.admin.enabled && head.host == sh.cfg.admin.effective_host(&sh.cfg.domain) {
+        return crate::admin_web::serve(sock, head, peer, tls.is_some(), Arc::clone(&sh)).await;
+    }
+
+    let proto = if tls.is_some() { "https" } else { "http" };
     let Some(tunnel) = sh.registry.lookup_host(&head.host) else {
         sh.metrics
             .public_conn(Protocol::Http, PublicResult::NotFound);
+        if sh.events.is_some() {
+            let ip = rewrite_head(
+                &head,
+                peer.ip(),
+                proto,
+                &sh.cfg.trusted_proxies,
+                sh.cfg.forwarded_headers,
+            )
+            .client_ip;
+            head_reject(&sh, &head, ip, None, "not_found", 404);
+        }
         return reject(
             sock,
             &response(404, "Not Found", "<h1>404</h1><p>tunnel not found</p>", ""),
         )
         .await;
+    };
+    let Rewritten { bytes, client_ip } = rewrite_head(
+        &head,
+        peer.ip(),
+        proto,
+        &sh.cfg.trusted_proxies,
+        sh.cfg.forwarded_headers,
+    );
+    if client_ip != peer.ip() && sh.ip_blocked(client_ip, BlockScope::Public) {
+        sh.metrics
+            .public_conn(Protocol::Http, PublicResult::Rejected);
+        head_reject(&sh, &head, client_ip, Some(&tunnel), "blocked", 403);
+        return reject(sock, &response(403, "Forbidden", "<h1>403</h1>", "")).await;
+    }
+    if let Some(Err(secs)) = tunnel.request_limit.as_ref().map(|b| b.check()) {
+        let r = response(
+            429,
+            "Too Many Requests",
+            "<h1>429</h1>",
+            &format!("Retry-After: {secs}\r\n"),
+        );
+        sh.metrics
+            .public_conn(Protocol::Http, PublicResult::Limited);
+        head_reject(&sh, &head, client_ip, Some(&tunnel), "limited", 429);
+        return reject(sock, &r).await;
+    }
+    let Some(ip_guard) = tunnel.public_per_ip.try_acquire(client_ip) else {
+        let r = response(
+            429,
+            "Too Many Requests",
+            "<h1>429</h1>",
+            "Retry-After: 1\r\n",
+        );
+        sh.metrics
+            .public_conn(Protocol::Http, PublicResult::Limited);
+        head_reject(&sh, &head, client_ip, Some(&tunnel), "limited", 429);
+        return reject(sock, &r).await;
     };
     let Ok(permit) = Arc::clone(&tunnel.conn_limit).try_acquire_owned() else {
         let r = response(
@@ -464,20 +650,15 @@ async fn handle(sock: TcpStream, peer: SocketAddr, sh: Arc<Shared>, tls: Option<
         );
         sh.metrics
             .public_conn(Protocol::Http, PublicResult::Limited);
+        head_reject(&sh, &head, client_ip, Some(&tunnel), "limited", 429);
         return reject(sock, &r).await;
     };
 
-    let proto = if tls.is_some() { "https" } else { "http" };
-    let Rewritten { bytes, client_ip } = rewrite_head(
-        &head,
-        peer.ip(),
-        proto,
-        &sh.cfg.trusted_proxies,
-        sh.cfg.forwarded_headers,
-    );
+    let permit = ConnPermit::new(permit, global, ip_guard);
+
     let visitor = SocketAddr::new(client_ip, peer.port());
     tracing::debug!(%peer, client_ip = %visitor.ip(), host = %tunnel.hostname, "public connection admitted");
-    let conn = PendingConn::new(
+    let mut conn = PendingConn::new(
         &tunnel,
         sock,
         bytes,
@@ -485,10 +666,22 @@ async fn handle(sock: TcpStream, peer: SocketAddr, sh: Arc<Shared>, tls: Option<
         Some(gateway_timeout()),
         &sh.metrics,
     );
+    conn.meta = ReqLog::new(
+        &sh,
+        RequestKind::Http,
+        &head.host,
+        client_ip,
+        Some(&tunnel),
+        Some(&head),
+    );
     if let Err(p) = pending::submit(&sh, &tunnel, visitor, conn, limits.pending_timeout()) {
         sh.metrics
             .public_conn(Protocol::Http, PublicResult::Rejected);
         // Control channel full or closed: fail fast instead of waiting for the reaper.
+        let mut p = p;
+        if let Some(m) = p.meta.take() {
+            m.reject("rejected", Some(503));
+        }
         let r = response(
             503,
             "Service Unavailable",
@@ -595,12 +788,40 @@ mod tests {
         assert!(rewrite(bogus, "127.0.0.1", true)
             .await
             .contains("Connection: close"));
-        // Untrusted peers keep their Connection header.
+        // Untrusted peers get Connection: close too.
         let text = rewrite(raw, "203.0.113.9", true).await;
-        assert!(text.contains("Connection: keep-alive\r\n"), "{text}");
+        assert_eq!(text.matches("onnection:").count(), 1, "{text}");
+        assert!(text.contains("Connection: close\r\n"), "{text}");
+        assert!(!text.contains("keep-alive"), "{text}");
+        // Untrusted upgrade stays open.
+        let text = rewrite(ws, "203.0.113.9", true).await;
         assert!(!text.contains("Connection: close"), "{text}");
         // Untrusted with injection off: head is byte-identical.
         assert_eq!(rewrite(raw, "203.0.113.9", false).await.as_bytes(), raw);
+    }
+
+    #[tokio::test]
+    async fn bare_lf_head_is_rejected() {
+        for raw in [
+            &b"GET / HTTP/1.1\nHost: a.test\nX-Forwarded-For: 127.0.0.1\n\n"[..],
+            b"GET / HTTP/1.1\r\nHost: a.test\nAccept: x\r\n\r\n",
+        ] {
+            assert!(matches!(parse_head(raw, 16384), Err(HeadError::Malformed)));
+        }
+    }
+
+    #[tokio::test]
+    async fn pipelined_second_request_cannot_bypass_rewrite() {
+        let raw = b"GET / HTTP/1.1\r\nHost: a.test\r\n\r\nGET /admin HTTP/1.1\r\nHost: a.test\r\n\
+            X-Forwarded-For: 127.0.0.1\r\n\r\n";
+        let head = head_of(raw).await;
+        let out = rewrite_head(&head, "203.0.113.9".parse().unwrap(), "http", &[], true).bytes;
+        let text = String::from_utf8(out.to_vec()).unwrap();
+        // The first head tells the app to close, so the pipelined request is never served.
+        assert!(
+            text.starts_with("GET / HTTP/1.1\r\nHost: a.test\r\nConnection: close\r\n"),
+            "{text}"
+        );
     }
 
     #[test]
@@ -648,9 +869,64 @@ mod tests {
     }
 
     #[test]
+    fn path_sanitizer_table() {
+        let long = format!("/{}", "a".repeat(600));
+        let cases: [(&str, &str); 11] = [
+            ("/a?b", "/a"),
+            ("/a#b", "/a"),
+            ("/a?x=1#frag", "/a"),
+            ("*", "*"),
+            ("http://evil.test/p/q?token=s3cr3t", "/p/q"),
+            ("https://evil.test", "/"),
+            ("http://evil.test?x=1", "/"),
+            ("/\u{1}a\u{7f}b\u{e9}c", "/_a_b_c"),
+            ("/?token=s3cr3t", "/"),
+            ("/ok/path", "/ok/path"),
+            ("", ""),
+        ];
+        for (raw, want) in cases {
+            assert_eq!(sanitize_path(raw), want, "{raw:?}");
+        }
+        let got = sanitize_path(&long);
+        assert_eq!(got.len(), 512);
+        assert!(got.starts_with("/aaa"));
+        // httparse refuses raw control bytes, so the parser path is covered with escapes.
+        let raw = b"GET /a%00b?x=1 HTTP/1.1\r\nHost: a.test\r\n\r\n";
+        let p = parse_head(raw, 16384).unwrap().unwrap();
+        assert_eq!(p.path, "/a%00b");
+        assert_eq!(p.method, "GET");
+    }
+
+    #[test]
+    fn user_agent_is_truncated_and_cleaned() {
+        let ua = "x".repeat(400);
+        let raw = format!("GET / HTTP/1.1\r\nHost: a.test\r\nUser-Agent: {ua}\r\n\r\n");
+        let p = parse_head(raw.as_bytes(), 16384).unwrap().unwrap();
+        assert_eq!(p.user_agent.unwrap().len(), 256);
+        let raw = b"GET / HTTP/1.1\r\nHost: a.test\r\nuser-agent: cu\xffrl/1\r\n\r\n";
+        let p = parse_head(raw, 16384).unwrap().unwrap();
+        assert_eq!(p.user_agent.as_deref(), Some("cu_rl/1"));
+        let raw = b"GET / HTTP/1.1\r\nHost: a.test\r\nUser-Agent:\r\n\r\n";
+        assert!(parse_head(raw, 16384)
+            .unwrap()
+            .unwrap()
+            .user_agent
+            .is_none());
+        // Never copied without capture; Cookie and Authorization never at all.
+        let raw =
+            b"GET /p?q HTTP/1.1\r\nHost: a.test\r\nUser-Agent: u\r\nCookie: sid=s3cr3t\r\n\r\n";
+        let p = parse_head_capture(raw, 16384, false).unwrap().unwrap();
+        assert!(p.method.is_empty() && p.path.is_empty() && p.user_agent.is_none());
+        assert_eq!(p.target, "/p?q");
+    }
+
+    #[test]
     fn redirect_keeps_target_and_formats_host_and_port() {
         let head = |host: &str, target: &str| Head {
             host: host.into(),
+            method: String::new(),
+            path: String::new(),
+            user_agent: None,
             target: target.into(),
             raw_host: host.into(),
             head_len: 0,
@@ -676,7 +952,7 @@ mod tests {
         assert_eq!(
             text,
             "POST /p HTTP/1.1\r\nHost: Foo.test:8080\r\nAccept: */*\r\n\
-             X-Forwarded-For: 203.0.113.9\r\nX-Forwarded-Proto: https\r\n\
+             Connection: close\r\nX-Forwarded-For: 203.0.113.9\r\nX-Forwarded-Proto: https\r\n\
              X-Forwarded-Host: Foo.test:8080\r\n\r\nBODY"
         );
     }

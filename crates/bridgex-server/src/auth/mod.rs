@@ -48,6 +48,10 @@ pub enum AuthError {
     InvalidToken,
     #[error("auth backend failure: {0}")]
     Backend(String),
+    /// The identity is valid but the registration gate refuses it; the message is shown to
+    /// the client.
+    #[error("{0}")]
+    Denied(String),
 }
 
 pub type VerifyFuture<'a> = Pin<Box<dyn Future<Output = Result<UserId, AuthError>> + Send + 'a>>;
@@ -55,6 +59,12 @@ pub type VerifyFuture<'a> = Pin<Box<dyn Future<Output = Result<UserId, AuthError
 /// Verifies a client-supplied token.
 pub trait Authenticator: Send + Sync {
     fn verify<'a>(&'a self, token: &'a str) -> VerifyFuture<'a>;
+
+    /// Whether the identity just returned by [`verify`](Self::verify) is on an auto-approve
+    /// list (`None` when this backend has no such notion).
+    fn auto_approve_hint(&self, _user: &str) -> Option<bool> {
+        None
+    }
 }
 
 /// Tries each backend in order. `InvalidToken` falls through to the next backend; a backend
@@ -78,10 +88,15 @@ impl Authenticator for ChainAuth {
                     Ok(user) => return Ok(user),
                     Err(AuthError::InvalidToken) => {}
                     Err(e @ AuthError::Backend(_)) => failure = Some(e),
+                    Err(e @ AuthError::Denied(_)) => return Err(e),
                 }
             }
             Err(failure.unwrap_or(AuthError::InvalidToken))
         })
+    }
+
+    fn auto_approve_hint(&self, user: &str) -> Option<bool> {
+        self.backends.iter().find_map(|b| b.auto_approve_hint(user))
     }
 }
 

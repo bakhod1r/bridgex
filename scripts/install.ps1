@@ -2,6 +2,10 @@
 #   irm https://bakhod1r.github.io/bridgex/install.ps1 | iex
 # Env: BRIDGEX_VERSION=v0.1.0  BRIDGEX_DIR=C:\path  BRIDGEX_BASE_URL=<mirror>
 $ErrorActionPreference = 'Stop'
+# TODO(owner): paste the minisign PUBLIC key (base64 line starting with RW) after `minisign -G`; see README.
+# Empty = signature check skipped. Windows has no minisign by default, so a configured key is only enforced
+# when minisign.exe is on PATH.
+$minisignPubKey = if ($env:BRIDGEX_MINISIGN_PUBKEY) { $env:BRIDGEX_MINISIGN_PUBKEY } else { '' }
 $repo = 'bakhod1r/bridgex'
 $version = if ($env:BRIDGEX_VERSION) { $env:BRIDGEX_VERSION } else { 'latest' }
 $name = 'bridgex-x86_64-pc-windows-msvc.zip'
@@ -15,6 +19,14 @@ New-Item -ItemType Directory -Path $tmp | Out-Null
 Write-Host "downloading $name ($version)"
 Invoke-WebRequest "$base/$name" -OutFile (Join-Path $tmp $name)
 Invoke-WebRequest "$base/SHA256SUMS" -OutFile (Join-Path $tmp 'SHA256SUMS')
+if ($minisignPubKey -and (Get-Command minisign -ErrorAction SilentlyContinue)) {
+  Invoke-WebRequest "$base/SHA256SUMS.minisig" -OutFile (Join-Path $tmp 'SHA256SUMS.minisig')
+  & minisign -Vqm (Join-Path $tmp 'SHA256SUMS') -x (Join-Path $tmp 'SHA256SUMS.minisig') -P $minisignPubKey
+  if ($LASTEXITCODE -ne 0) { throw 'SHA256SUMS signature INVALID, refusing to install' }
+  Write-Host 'SHA256SUMS signature OK'
+} else {
+  Write-Host 'note: signature check skipped (no key configured or minisign not installed); checksum only'
+}
 $want = (Get-Content (Join-Path $tmp 'SHA256SUMS') | Where-Object { $_ -match [regex]::Escape($name) + '$' } | Select-Object -First 1) -split '\s+' | Select-Object -First 1
 if (-not $want) { throw "$name is not listed in SHA256SUMS" }
 $got = (Get-FileHash (Join-Path $tmp $name) -Algorithm SHA256).Hash.ToLower()

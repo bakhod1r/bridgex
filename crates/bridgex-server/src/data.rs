@@ -8,18 +8,20 @@ use std::time::Duration;
 use bridgex_proto::{FrameReader, Pair, ProtoError};
 use tokio::io::{copy_bidirectional, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::OwnedSemaphorePermit;
 use tokio::time::{sleep, timeout};
 
 use crate::metrics::{DataReject, PublicResult};
 use crate::pending::PendingConn;
+use crate::reqlog::ConnStats;
 use crate::splice::{idle_watch, Metered};
 use crate::tls::{HandshakeError, PublicStream};
-use crate::tunnel::Tunnel;
+use crate::tunnel::{DataSlot, Tunnel};
 use crate::Shared;
 
 /// One deadline for TLS handshake plus `Pair` frame.
 const PAIR_TIMEOUT: Duration = Duration::from_secs(5);
+/// Shorter deadline for sockets that are not from the control IP.
+const FOREIGN_PAIR_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Why a data socket never became a splice.
 #[derive(Debug, thiserror::Error)]
@@ -64,7 +66,7 @@ pub async fn accept_loop(listener: TcpListener, tunnel: Arc<Tunnel>, sh: Arc<Sha
 /// Spawn the pairing task for `sock`, or close it at once when the tunnel already has too many
 /// sockets that have not paired. The permit is taken before any handshake work.
 fn admit(sock: TcpStream, peer: SocketAddr, tunnel: &Arc<Tunnel>, sh: &Arc<Shared>) {
-    let Ok(permit) = Arc::clone(&tunnel.unpaired_limit).try_acquire_owned() else {
+    let Some(permit) = tunnel.admit_data(peer.ip()) else {
         sh.metrics.data_rejected(DataReject::Cap);
         tracing::debug!(tunnel = %tunnel.id, %peer, "unpaired data connection cap reached");
         return;
@@ -77,8 +79,9 @@ fn admit(sock: TcpStream, peer: SocketAddr, tunnel: &Arc<Tunnel>, sh: &Arc<Share
 async fn handshake_and_read(
     sock: TcpStream,
     sh: &Shared,
+    deadline: Duration,
 ) -> Result<(FrameReader<PublicStream>, Pair), PairError> {
-    timeout(PAIR_TIMEOUT, async {
+    timeout(deadline, async {
         let _ = sock.set_nodelay(true);
         let sock = match &sh.internal_tls {
             Some(acceptor) => PublicStream::accept_tls(acceptor, sock).await?,
@@ -106,13 +109,13 @@ fn claim(tunnel: &Tunnel, pair: &Pair) -> Result<PendingConn, PairError> {
     Ok(p)
 }
 
-async fn pair(
-    sock: TcpStream,
-    unpaired: OwnedSemaphorePermit,
-    tunnel: Arc<Tunnel>,
-    sh: Arc<Shared>,
-) {
-    let (reader, pair) = match handshake_and_read(sock, &sh).await {
+async fn pair(sock: TcpStream, unpaired: DataSlot, tunnel: Arc<Tunnel>, sh: Arc<Shared>) {
+    let deadline = if unpaired.foreign {
+        FOREIGN_PAIR_TIMEOUT
+    } else {
+        PAIR_TIMEOUT
+    };
+    let (reader, pair) = match handshake_and_read(sock, &sh, deadline).await {
         Ok(v) => v,
         Err(e) => {
             sh.metrics.data_rejected(e.reason());
@@ -136,6 +139,7 @@ async fn pair(
         permit: _permit,
         created,
         gauge,
+        meta,
         ..
     } = p;
     drop(gauge);
@@ -144,12 +148,25 @@ async fn pair(
     sh.metrics
         .public_conn(tunnel.protocol, PublicResult::Paired);
     let activity = Arc::new(AtomicU64::new(0));
+    tunnel
+        .stats
+        .conns
+        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let mut socket = Metered::new(
         socket,
         Arc::clone(&activity),
         sh.metrics.bytes_in(),
         sh.metrics.bytes_out(),
     );
+    // Log counters exist only with `[state]`; otherwise nothing extra is allocated.
+    let stats = meta.as_ref().map(|m| {
+        let st = Arc::new(ConnStats::default());
+        (st, m.is_http())
+    });
+    if let Some((st, http)) = &stats {
+        socket = socket.with_stats(Arc::clone(st), *http);
+    }
+    let prefix_len = prefix.len() as u64;
 
     let bytes_in = sh.metrics.bytes_in();
     let spliced = async {
@@ -170,5 +187,17 @@ async fn pair(
         res = spliced => if let Err(e) = res {
             tracing::debug!(tunnel = %tunnel.id, error = %e, "splice ended with error");
         },
+    }
+    // Every exit path of the splice lands here, so exactly one row is emitted.
+    if let (Some(m), Some((st, _))) = (meta, stats) {
+        tunnel.stats.bytes_in.fetch_add(
+            st.bytes_in.load(std::sync::atomic::Ordering::Relaxed) + prefix_len,
+            std::sync::atomic::Ordering::Relaxed,
+        );
+        tunnel.stats.bytes_out.fetch_add(
+            st.bytes_out.load(std::sync::atomic::Ordering::Relaxed),
+            std::sync::atomic::Ordering::Relaxed,
+        );
+        m.paired(&st, prefix_len);
     }
 }

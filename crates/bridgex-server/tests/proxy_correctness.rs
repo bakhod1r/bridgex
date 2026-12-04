@@ -158,7 +158,7 @@ async fn websocket_upgrade_keeps_its_connection_header() {
 }
 
 #[tokio::test]
-async fn untrusted_peer_keeps_keepalive() {
+async fn untrusted_peer_keepalive_is_rewritten_to_close() {
     let srv = spawn_server(|_| {}).await;
     let app = spawn_keepalive_app("app").await;
     let (c, o) = open(srv.control, Some("foo"), TOKEN).await.unwrap();
@@ -175,5 +175,26 @@ async fn untrusted_peer_keeps_keepalive() {
         buf.extend_from_slice(&chunk[..n]);
     }
     let text = String::from_utf8_lossy(&buf);
-    assert!(text.contains("Connection: keep-alive"), "{text}");
+    assert!(text.contains("Connection: close"), "{text}");
+    assert!(!text.contains("keep-alive"), "{text}");
+}
+
+#[tokio::test]
+async fn untrusted_peer_gets_connection_close_and_lf_head_is_400() {
+    // Default config: loopback is not a trusted proxy.
+    let srv = spawn_server(|_| {}).await;
+    let app = spawn_keepalive_app("app").await;
+    let (c, o) = open(srv.control, Some("foo"), TOKEN).await.unwrap();
+    let _f = forward_loop(c, o, app);
+
+    let req = "GET /a HTTP/1.1\r\nHost: foo.test.local\r\nConnection: keep-alive\r\n\r\n\
+               GET /b HTTP/1.1\r\nHost: foo.test.local\r\nX-Forwarded-For: 127.0.0.1\r\n\r\n";
+    let resp = raw_request(srv.http, &[req.as_bytes()]).await;
+    assert!(resp.contains("Connection: close"), "app saw: {resp}");
+    assert!(!resp.contains("keep-alive"), "app saw: {resp}");
+    assert!(!resp.contains("GET /b"), "pipelined request leaked: {resp}");
+
+    let lf = "GET / HTTP/1.1\nHost: foo.test.local\nX-Forwarded-For: 127.0.0.1\n\n";
+    let resp = raw_request(srv.http, &[lf.as_bytes()]).await;
+    assert!(resp.starts_with("HTTP/1.1 400 "), "{resp}");
 }

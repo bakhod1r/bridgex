@@ -47,7 +47,7 @@ async fn free_addr() -> SocketAddr {
 
 #[tokio::test]
 async fn single_and_concurrent_requests() {
-    let srv = spawn_server(|_| {}).await;
+    let srv = spawn_server(|c| c.limits.conns_per_ip_per_tunnel = 0).await;
     let local = spawn_http_hello().await;
     let shutdown = CancellationToken::new();
     let mut client = bridgex_client::spawn(

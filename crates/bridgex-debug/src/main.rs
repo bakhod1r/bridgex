@@ -45,6 +45,9 @@ enum Command {
         /// Address of the web UI. Keep it on loopback: captures may contain secrets.
         #[arg(long, default_value = "127.0.0.1:4040")]
         ui: SocketAddr,
+        /// Extra `Host` value (host:port) the UI accepts besides loopback. Repeatable.
+        #[arg(long = "allow-host")]
+        allow_host: Vec<String>,
         /// Bytes captured per direction per connection.
         #[arg(long, default_value_t = 16 * 1024)]
         capture_bytes: usize,
@@ -109,6 +112,7 @@ async fn run(command: Command, stop: CancellationToken) -> anyhow::Result<()> {
             listen,
             upstream,
             ui,
+            allow_host,
             capture_bytes,
             history,
         } => {
@@ -129,7 +133,7 @@ async fn run(command: Command, stop: CancellationToken) -> anyhow::Result<()> {
                     capture_bytes,
                     stop.clone()
                 ),
-                ui::serve(ui_listener, store, stop),
+                ui::serve(ui_listener, store, stop, allow_host),
             );
             Ok(())
         }
@@ -263,6 +267,7 @@ mod tests {
                 listen,
                 upstream: up_addr.to_string(),
                 ui,
+                allow_host: Vec::new(),
                 capture_bytes: 1024,
                 history: 10,
             },
@@ -285,7 +290,10 @@ mod tests {
         for _ in 0..100 {
             seen = http(
                 ui,
-                "GET /api/requests HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n",
+                &format!(
+                    "GET /api/requests HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\n\r\n",
+                    ui.port()
+                ),
             )
             .await;
             if seen.contains("/hello") && seen.contains("\"status\":200") {
@@ -311,6 +319,7 @@ mod tests {
                 listen: taken_addr,
                 upstream: "x:1".into(),
                 ui: free_addr().await,
+                allow_host: Vec::new(),
                 capture_bytes: 1,
                 history: 1,
             },
@@ -325,6 +334,7 @@ mod tests {
                 listen: free_addr().await,
                 upstream: "x:1".into(),
                 ui: taken_addr,
+                allow_host: Vec::new(),
                 capture_bytes: 1,
                 history: 1,
             },

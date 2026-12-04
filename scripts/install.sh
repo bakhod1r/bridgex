@@ -6,6 +6,9 @@ set -eu
 
 REPO="bakhod1r/bridgex"
 VERSION="${BRIDGEX_VERSION:-latest}"
+# TODO(owner): paste the minisign PUBLIC key here (the base64 line from release-key.pub, starts with "RW")
+# after running `minisign -G` (see README, "Verifying releases"). Empty = signature check skipped.
+BRIDGEX_MINISIGN_PUBKEY="${BRIDGEX_MINISIGN_PUBKEY:-}"
 die() { echo "error: $*" >&2; exit 1; }
 
 case "$(uname -s)" in
@@ -38,6 +41,18 @@ tmp="$(mktemp -d)"   # lives in /tmp, cleaned by the OS
 echo "downloading $name ($VERSION)"
 curl -fsSL "$base/$name" -o "$tmp/$name" || die "download failed (no release published yet? try: cargo install --locked --git https://github.com/$REPO bridgex-client)"
 curl -fsSL "$base/SHA256SUMS" -o "$tmp/SHA256SUMS" || die "could not download SHA256SUMS"
+# Verify the SHA256SUMS signature (key embedded above). Bad signature is fatal.
+if [ -n "$BRIDGEX_MINISIGN_PUBKEY" ]; then
+  if command -v minisign >/dev/null 2>&1; then
+    curl -fsSL "$base/SHA256SUMS.minisig" -o "$tmp/SHA256SUMS.minisig" || die "could not download SHA256SUMS.minisig"
+    minisign -Vqm "$tmp/SHA256SUMS" -x "$tmp/SHA256SUMS.minisig" -P "$BRIDGEX_MINISIGN_PUBKEY" || die "SHA256SUMS signature INVALID, refusing to install"
+    echo "SHA256SUMS signature OK"
+  else
+    echo "note: minisign not installed, skipping signature check (checksum only)" >&2
+  fi
+else
+  echo "note: no signing key configured (BRIDGEX_MINISIGN_PUBKEY empty), skipping signature check" >&2
+fi
 want="$(grep " $name\$" "$tmp/SHA256SUMS" | cut -d' ' -f1)"
 [ -n "$want" ] || die "$name is not listed in SHA256SUMS"
 [ "$(sum "$tmp/$name")" = "$want" ] || die "checksum mismatch, refusing to install"

@@ -10,6 +10,9 @@
 set -euo pipefail
 
 REPO="bakhod1r/bridgex"
+# TODO(owner): paste the minisign PUBLIC key here (the base64 line from release-key.pub, starts with "RW")
+# after running `minisign -G` (see README, "Verifying releases"). Empty = signature check skipped.
+BRIDGEX_MINISIGN_PUBKEY="${BRIDGEX_MINISIGN_PUBKEY:-}"
 PREFIX="${PREFIX:-/opt/bridgex}"
 DOMAIN="" CERT="" KEY="" BINARY="" VERSION="latest" HTTP_ADDR="127.0.0.1:8081" NO_SYSTEMD=0 NO_USER=0
 
@@ -44,7 +47,8 @@ CONF="$PREFIX/server.toml"; TOKENS="$PREFIX/tokens.toml"
 { [ -z "$CERT" ] && [ -z "$KEY" ]; } || { [ -f "$CERT" ] && [ -f "$KEY" ]; } || die "--cert and --key must both exist"
 
 # 1. binary
-tmp="$(mktemp -d)"   # lives in /tmp, cleaned by the OS
+tmp="$(mktemp -d)"
+trap 'rm -rf "$tmp"' EXIT
 if [ -z "$BINARY" ] && [ -x "$HERE/bridgex-server" ]; then BINARY="$HERE/bridgex-server"; fi
 if [ -z "$BINARY" ]; then
   command -v curl >/dev/null || die "curl is required to download a release"
@@ -53,6 +57,18 @@ if [ -z "$BINARY" ]; then
   if [ "$VERSION" = latest ]; then base="https://github.com/$REPO/releases/latest/download"; else base="https://github.com/$REPO/releases/download/$VERSION"; fi
   echo "downloading $name ($VERSION)"
   curl -fsSL "$base/$name" -o "$tmp/$name" && curl -fsSL "$base/SHA256SUMS" -o "$tmp/SHA256SUMS" || die "download failed (no release yet? use --binary)"
+  # Verify the SHA256SUMS signature (key embedded above). Bad signature is fatal.
+  if [ -n "$BRIDGEX_MINISIGN_PUBKEY" ]; then
+    if command -v minisign >/dev/null 2>&1; then
+      curl -fsSL "$base/SHA256SUMS.minisig" -o "$tmp/SHA256SUMS.minisig" || die "could not download SHA256SUMS.minisig"
+      minisign -Vqm "$tmp/SHA256SUMS" -x "$tmp/SHA256SUMS.minisig" -P "$BRIDGEX_MINISIGN_PUBKEY" || die "SHA256SUMS signature INVALID, refusing to install"
+      echo "SHA256SUMS signature OK"
+    else
+      echo "note: minisign not installed, skipping signature check (checksum only)" >&2
+    fi
+  else
+    echo "note: no signing key configured (BRIDGEX_MINISIGN_PUBKEY empty), skipping signature check" >&2
+  fi
   (cd "$tmp" && grep " $name\$" SHA256SUMS | sha256sum -c -) || die "checksum mismatch"
   tar -xzf "$tmp/$name" -C "$tmp" --strip-components=1
   BINARY="$tmp/bridgex-server"
@@ -104,9 +120,16 @@ chown "root:$OWNER" "$CONF" "$TOKENS"; chmod 640 "$CONF" "$TOKENS"; chown -R "$O
 # 4. systemd
 if [ "$NO_SYSTEMD" -eq 0 ]; then
   command -v systemctl >/dev/null || die "systemd not found (use --no-systemd)"
-  sed "s#/opt/bridgex#$PREFIX#g" > /etc/systemd/system/bridgex.service <<'UNIT'
+  # Single source of truth: deploy/systemd/bridgex.service. When run from a checkout, install that file;
+  # otherwise (curl | bash) use the embedded copy, kept identical by deploy/test-unit-sync.sh.
+  if [ -f "$HERE/../deploy/systemd/bridgex.service" ]; then
+    sed "s#/opt/bridgex#$PREFIX#g" "$HERE/../deploy/systemd/bridgex.service" > /etc/systemd/system/bridgex.service
+  else
+    sed "s#/opt/bridgex#$PREFIX#g" > /etc/systemd/system/bridgex.service <<'UNIT'
+# BEGIN-UNIT
 [Unit]
 Description=bridgex tunnel server
+Documentation=https://github.com/bakhod1r/bridgex
 After=network-online.target
 Wants=network-online.target
 
@@ -120,6 +143,10 @@ Restart=always
 RestartSec=2
 LimitNOFILE=65536
 TimeoutStopSec=40
+UMask=0077
+StateDirectory=bridgex
+
+# Hardening: the server only needs to bind sockets and read its config and TLS files.
 NoNewPrivileges=yes
 CapabilityBoundingSet=
 AmbientCapabilities=
@@ -133,6 +160,10 @@ ProtectKernelLogs=yes
 ProtectControlGroups=yes
 ProtectClock=yes
 ProtectHostname=yes
+ProtectProc=invisible
+ProcSubset=pid
+PrivateUsers=yes
+RemoveIPC=yes
 RestrictNamespaces=yes
 RestrictRealtime=yes
 RestrictSUIDSGID=yes
@@ -146,7 +177,9 @@ ReadOnlyPaths=/opt/bridgex
 
 [Install]
 WantedBy=multi-user.target
+# END-UNIT
 UNIT
+  fi
   systemctl daemon-reload
   systemctl enable bridgex >/dev/null 2>&1
   systemctl restart bridgex
@@ -156,7 +189,15 @@ fi
 
 echo
 echo "bridgex server installed in $PREFIX"
-[ -n "$newtoken" ] && { echo "admin token (shown once, only its hash is stored):"; echo "  $newtoken"; }
+if [ -n "$newtoken" ]; then
+  if [ -t 1 ]; then
+    echo "admin token (shown once, only its hash is stored):"; echo "  $newtoken"
+  else
+    # stdout is not a terminal (piped/logged): never print the secret, write it root-only instead
+    ( umask 077; printf '%s\n' "$newtoken" > "$PREFIX/admin-token.txt" )
+    echo "admin token written to $PREFIX/admin-token.txt (root-only); read it, then delete the file"
+  fi
+fi
 echo "client: bridgex auth <token> --server ${DOMAIN:-your.domain}:4321"
 [ -z "$CERT" ] && echo "note: no TLS certificate given; clients need --insecure-plaintext (dev only). Re-run with --cert/--key."
 echo "put nginx in front: proxy_pass http://$HTTP_ADDR; (see README)"

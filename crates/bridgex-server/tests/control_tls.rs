@@ -164,3 +164,22 @@ async fn untrusted_peer_headers_are_replaced() {
         "{text}"
     );
 }
+
+#[tokio::test]
+async fn non_loopback_plaintext_control_refuses_without_opt_out() {
+    let err = try_spawn_server(|c| c.control_addr = "0.0.0.0:0".parse().unwrap())
+        .await
+        .err()
+        .expect("must refuse to start");
+    assert!(err.to_string().contains("control_tls = false"), "{err}");
+}
+
+#[tokio::test]
+async fn non_loopback_plaintext_control_starts_with_explicit_opt_out() {
+    let srv = spawn_server(|c| {
+        c.control_addr = "0.0.0.0:0".parse().unwrap();
+        c.control_tls = Some(false);
+    })
+    .await;
+    assert!(srv.control.port() != 0);
+}

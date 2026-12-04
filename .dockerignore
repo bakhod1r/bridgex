@@ -1,3 +1,13 @@
 target
+.git
 .github
+deploy/
+dist/
+docs/
+console-mock/
+design-system/
+**/*.local
+**/*.local.*
+**/*.png
+**/*.gif
 PLAN.md

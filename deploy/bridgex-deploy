@@ -1,23 +1,100 @@
 #!/bin/bash
 # Installed at /usr/local/sbin/bridgex-deploy (root). Called via sudo by the CD wrapper.
-# Reads a .tar.gz on stdin that contains the `bridgex-server` binary, installs it as a new
-# release, switches the symlink, restarts the systemd unit, health-checks, and rolls back on failure.
+# Reads a .tar.gz on stdin that contains the `bridgex-server` binary (and optionally a
+# detached minisign signature `bridgex-server.minisig`), installs it as a new release,
+# switches the symlink, restarts the systemd unit, health-checks, and rolls back on failure.
+#
+# Signature verification (audit H2): if /opt/bridgex/release-key.pub exists, the archive MUST
+# contain bridgex-server.minisig and `minisign -V` must accept it against that pinned key.
+# If the key file does not exist, a loud warning is printed and the deploy continues UNVERIFIED.
+# This is temporary: it becomes mandatory once the release workflow signs binaries (S0-3).
 set -euo pipefail
 tag="${1:-}"
 [[ "$tag" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9.]+)?$ ]] || { echo "invalid tag" >&2; exit 2; }
+
 BASE=/opt/bridgex
+TESTING=0
+# Test hook: only honoured when BRIDGEX_DEPLOY_TEST=1 is set explicitly; ignored otherwise.
+if [ "${BRIDGEX_DEPLOY_TEST:-}" = 1 ] && [ -n "${BRIDGEX_DEPLOY_BASE:-}" ]; then
+  BASE="$BRIDGEX_DEPLOY_BASE"
+  TESTING=1
+fi
 REL="$BASE/releases/$tag"
 LINK="$BASE/bin/bridgex-server"
+PUBKEY="$BASE/release-key.pub"
+BIN=bridgex-server
+SIG=bridgex-server.minisig
 
-install -d -m 755 "$REL" "$BASE/bin"
-tar -xzf - -C "$REL" --no-same-owner --no-same-permissions bridgex-server
-chmod 755 "$REL/bridgex-server"
-chown -R root:root "$REL"
-"$REL/bridgex-server" --help >/dev/null 2>&1 || { echo "binary does not run" >&2; exit 3; }
+tmp="$(mktemp -d)"
+trap 'find "$tmp" -mindepth 1 -delete 2>/dev/null; rmdir "$tmp" 2>/dev/null || true' EXIT
+
+# L14: never reuse a release dir; redeploying a tag would make `prev` point at the new binary.
+if [ -e "$REL" ] || [ -L "$REL" ]; then
+  echo "release $tag already exists at $REL; refusing to overwrite (use a new tag)" >&2
+  exit 4
+fi
+
+cat > "$tmp/archive.tgz"
+
+# Validate members before extracting anything.
+names="$(tar -tzf "$tmp/archive.tgz")" || { echo "unreadable archive" >&2; exit 5; }
+types="$(tar -tvzf "$tmp/archive.tgz" | cut -c1)"
+[ -n "$names" ] || { echo "empty archive" >&2; exit 5; }
+[ "$(printf '%s\n' "$names" | wc -l)" = "$(printf '%s\n' "$types" | wc -l)" ] || { echo "unparseable archive listing" >&2; exit 5; }
+while IFS= read -r t; do
+  [ "$t" = "-" ] || { echo "archive contains a non-regular member (type '$t')" >&2; exit 5; }
+done <<< "$types"
+have_bin=0
+while IFS= read -r n; do
+  case "$n" in
+    /*) echo "absolute path in archive: $n" >&2; exit 5 ;;
+  esac
+  case "/$n/" in
+    */../*) echo "'..' component in archive: $n" >&2; exit 5 ;;
+  esac
+  case "$n" in
+    "$BIN") have_bin=1 ;;
+    "$SIG") ;;
+    *) echo "unexpected archive member: $n" >&2; exit 5 ;;
+  esac
+done <<< "$names"
+[ "$have_bin" = 1 ] || { echo "archive lacks $BIN" >&2; exit 5; }
+
+mkdir "$tmp/x"
+tar -xzf "$tmp/archive.tgz" -C "$tmp/x" --no-same-owner --no-same-permissions
+# Belt and braces: the extracted tree must be regular files only.
+if [ -n "$(find "$tmp/x" -mindepth 1 ! -type f)" ]; then
+  echo "extracted tree contains non-regular files" >&2; exit 5
+fi
+
+if [ -f "$PUBKEY" ]; then
+  [ -f "$tmp/x/$SIG" ] || { echo "release-key.pub is pinned but archive has no $SIG" >&2; exit 6; }
+  command -v minisign >/dev/null || { echo "minisign not installed but release-key.pub is pinned" >&2; exit 6; }
+  minisign -V -p "$PUBKEY" -m "$tmp/x/$BIN" -x "$tmp/x/$SIG" >/dev/null \
+    || { echo "signature verification FAILED" >&2; exit 6; }
+  echo "signature verified"
+else
+  echo "WARNING: $PUBKEY not found; deploying an UNSIGNED binary WITHOUT verification." >&2
+  echo "WARNING: install the pinned minisign public key there to enforce signatures." >&2
+fi
+
+install -d -m 755 "$BASE/releases" "$BASE/bin"
+mkdir -m 755 "$REL"
+if [ "$TESTING" = 1 ]; then
+  install -m 755 "$tmp/x/$BIN" "$REL/$BIN"
+else
+  install -m 755 -o root -g root "$tmp/x/$BIN" "$REL/$BIN"
+fi
+
+# Smoke test as the unprivileged service user, never as root.
+if ! runuser -u bridgex -- "$REL/$BIN" --help >/dev/null 2>&1; then
+  echo "binary does not run" >&2
+  exit 3
+fi
 
 prev=""
 [ -L "$LINK" ] && prev="$(readlink "$LINK")"
-ln -sfn "$REL/bridgex-server" "$LINK"
+ln -sfn "$REL/$BIN" "$LINK"
 systemctl restart bridgex
 
 healthy() {

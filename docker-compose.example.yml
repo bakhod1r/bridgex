@@ -12,7 +12,8 @@ services:
     network_mode: host
     volumes:
       - ./config/server.docker.toml:/etc/bridgex/server.toml:ro
-      - ./config/tokens.example.toml:/etc/bridgex/tokens.toml:ro
+      # Create config/tokens.toml from config/tokens.example.toml first (the example is not valid).
+      - ./config/tokens.toml:/etc/bridgex/tokens.toml:ro
       # Certificate for the control host (required: control/data TLS is on when it is set).
       - /etc/letsencrypt/live/example.com:/etc/bridgex/tls:ro
     read_only: true
