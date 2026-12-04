@@ -25,6 +25,8 @@ pub struct SessionRow {
     /// `None`: the identity row is gone (revoked).
     pub role: Option<Role>,
     pub display: Option<String>,
+    /// The user must change their password before anything else (local login).
+    pub must_change: bool,
 }
 
 /// Everything needed to start a session.
@@ -40,6 +42,8 @@ pub struct NewSession {
     pub csrf_sha256: [u8; 32],
     pub expires_at: i64,
     pub bound_ip: Option<String>,
+    /// Session may only change the password (local bootstrap or admin-issued password).
+    pub must_change: bool,
     /// Truncated client address (see `store::truncate_ip`).
     pub ip: Option<String>,
     pub user_agent: Option<String>,
@@ -122,8 +126,8 @@ pub fn login(
     }
     t.execute(
         "INSERT INTO admin_sessions \
-         (id_sha256, identity, bound_ip, csrf_sha256, created_at, last_seen_at, expires_at, ip, user_agent) \
-         VALUES (?1,?2,?3,?4,?5,?5,?6,?7,?8)",
+         (id_sha256, identity, bound_ip, csrf_sha256, created_at, last_seen_at, expires_at, ip, user_agent, must_change) \
+         VALUES (?1,?2,?3,?4,?5,?5,?6,?7,?8,?9)",
         params![
             s.id_sha256.to_vec(),
             s.identity,
@@ -132,7 +136,8 @@ pub fn login(
             s.ts,
             s.expires_at,
             s.ip,
-            s.user_agent
+            s.user_agent,
+            i64::from(s.must_change)
         ],
     )?;
     append(
@@ -159,7 +164,7 @@ pub fn lookup(
     let row = conn
         .query_row(
             "SELECT s.identity, s.csrf_sha256, s.created_at, s.last_seen_at, s.expires_at, \
-             s.bound_ip, i.role, i.display \
+             s.bound_ip, i.role, i.display, s.must_change \
              FROM admin_sessions s LEFT JOIN admin_identities i ON i.identity = s.identity \
              WHERE s.id_sha256 = ?1",
             [id_sha256.to_vec()],
@@ -174,6 +179,7 @@ pub fn lookup(
                     bound_ip: r.get(5)?,
                     role: role.as_deref().and_then(Role::parse),
                     display: r.get(7)?,
+                    must_change: r.get::<_, i64>(8)? != 0,
                 })
             },
         )

@@ -23,6 +23,8 @@ use rand::RngCore;
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 
+use super::local::{self as localpw, LocalAuth};
+use super::oidc::{GoogleWeb, GoogleWebOptions};
 use super::perm::{self, Access, Role, RolePerms};
 use super::provider::{
     GithubWeb, GithubWebOptions, Identity, LoginError, Secret, WebLoginProvider,
@@ -31,6 +33,7 @@ use super::{reply, text, Visitor};
 use crate::config::{Config, IpMode};
 use crate::ratelimit::RateLimiter;
 use crate::store::admin::{self as db, AdminDb, AuditRow, NewSession};
+use crate::store::local as creds;
 use crate::store::truncate_ip;
 use crate::store::writer::Clock;
 
@@ -44,6 +47,8 @@ const MAX_PENDING: usize = 10_000;
 /// `last_seen_at` moves at most this often.
 const TOUCH_EVERY_MS: i64 = 60_000;
 const SID_LEN: usize = 43;
+/// Largest accepted JSON body on the sign-in and password endpoints.
+pub(crate) const MAX_AUTH_BODY: usize = 4 * 1024;
 
 const SESSION_SET_ATTRS: &str = "; Secure; HttpOnly; SameSite=Strict; Path=/";
 const OAUTH_SET_ATTRS: &str = "; Secure; HttpOnly; SameSite=Lax; Path=/; Max-Age=600";
@@ -184,7 +189,11 @@ struct Authed {
     csrf_hash: Vec<u8>,
     csrf_token: String,
     expires_at: i64,
+    must_change: bool,
 }
+
+/// Expiry (ms) and flow binding of a started OAuth flow.
+type Pending = (i64, [u8; 32]);
 
 /// The console's authentication runtime.
 pub(crate) struct AdminAuth {
@@ -193,8 +202,13 @@ pub(crate) struct AdminAuth {
     providers: HashMap<&'static str, Arc<dyn WebLoginProvider>>,
     /// Lowercase GitHub logins allowed to sign in; swapped on `SIGHUP`.
     admin_users: RwLock<Arc<HashSet<String>>>,
-    /// `sha256(state)` to expiry (ms) of OAuth flows that were started and not yet finished.
-    pending: Mutex<HashMap<[u8; 32], i64>>,
+    /// Lowercase Google account emails allowed to sign in; swapped on `SIGHUP`.
+    admin_emails: RwLock<Arc<HashSet<String>>>,
+    /// `sha256(state)` to (expiry in ms, `sha256(verifier.nonce)`) of OAuth flows that were
+    /// started and not yet finished; the cookie's verifier and nonce must match the binding.
+    pending: Mutex<HashMap<[u8; 32], Pending>>,
+    /// Local sign-in; `None` unless `admin.local_login`.
+    local: Option<LocalAuth>,
     per_ip: RateLimiter,
     global: RateLimiter,
     idle_ms: i64,
@@ -227,11 +241,39 @@ impl AdminAuth {
             .map_err(|e| format!("github http client: {e}"))?;
             providers.insert("github", Arc::new(g));
         }
+        if a.sign_in_methods().google {
+            let path = a
+                .google_client_secret_file
+                .as_ref()
+                .ok_or("admin.google_client_secret_file is not set")?;
+            let secret = Secret::load(path).map_err(|e| format!("google client secret: {e}"))?;
+            let g = GoogleWeb::new(GoogleWebOptions {
+                client_id: a.google_client_id.clone(),
+                client_secret: secret,
+                oauth_base: a.google_oauth_base.clone(),
+                redirect_uri: format!("{scheme}://{host}/admin/auth/google/callback"),
+            })
+            .map_err(|e| format!("google http client: {e}"))?;
+            providers.insert("google", Arc::new(g));
+        }
+        let local = if a.local_login {
+            let path = a
+                .super_admin_password_hash_file
+                .as_ref()
+                .ok_or("admin.super_admin_password_hash_file is not set")?;
+            let phc = localpw::load_hash_file(path)
+                .map_err(|e| format!("super admin password hash: {e}"))?;
+            Some(LocalAuth::new(Some(phc)).map_err(|e| format!("local login: {e}"))?)
+        } else {
+            None
+        };
         Ok(Self {
             db,
             clock,
             providers,
             admin_users: RwLock::new(Arc::new(lower_set(&a.admin_users))),
+            admin_emails: RwLock::new(Arc::new(lower_set(&a.admin_emails))),
+            local,
             pending: Mutex::new(HashMap::new()),
             per_ip: RateLimiter::new(a.login_per_min),
             global: RateLimiter::new(a.login_global_per_min),
@@ -242,13 +284,17 @@ impl AdminAuth {
         })
     }
 
-    /// Swaps in a new GitHub admin allow-list (SIGHUP). Sessions of removed logins die on
-    /// their next request.
-    pub(crate) fn set_admin_users(&self, users: &[String]) {
+    /// Swaps in new GitHub and Google admin allow-lists (SIGHUP). Sessions of removed
+    /// identities die on their next request.
+    pub(crate) fn set_admin_users(&self, users: &[String], emails: &[String]) {
         *self
             .admin_users
             .write()
             .unwrap_or_else(PoisonError::into_inner) = Arc::new(lower_set(users));
+        *self
+            .admin_emails
+            .write()
+            .unwrap_or_else(PoisonError::into_inner) = Arc::new(lower_set(emails));
     }
 
     pub(crate) fn sweep(&self) {
@@ -258,7 +304,19 @@ impl AdminAuth {
         self.pending
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .retain(|_, exp| *exp > now);
+            .retain(|_, (exp, _)| *exp > now);
+        if let Some(l) = &self.local {
+            l.sweep(now);
+        }
+    }
+
+    fn admin_emails(&self) -> Arc<HashSet<String>> {
+        Arc::clone(
+            &self
+                .admin_emails
+                .read()
+                .unwrap_or_else(PoisonError::into_inner),
+        )
     }
 
     fn admin_users(&self) -> Arc<HashSet<String>> {
@@ -300,10 +358,15 @@ impl AdminAuth {
     }
 
     /// Entry point for `/admin/auth/*` and `/admin/api/*` (already past the HTTPS gate).
-    pub(crate) async fn handle<B>(&self, v: &Visitor, req: &Request<B>) -> Response<Full<Bytes>> {
+    pub(crate) async fn handle<B>(
+        &self,
+        v: &Visitor,
+        req: &Request<B>,
+        body: Bytes,
+    ) -> Response<Full<Bytes>> {
         let path = req.uri().path();
         if let Some(rest) = path.strip_prefix("/admin/auth/") {
-            return self.auth_route(v, req, rest).await;
+            return self.auth_route(v, req, rest, &body).await;
         }
         let rest = path.strip_prefix("/admin/api").unwrap_or("");
         self.api_route(v, req, rest).await
@@ -316,7 +379,13 @@ impl AdminAuth {
         v: &Visitor,
         req: &Request<B>,
         rest: &str,
+        body: &Bytes,
     ) -> Response<Full<Bytes>> {
+        match rest {
+            "local" if self.local.is_some() => return self.local_login(v, req, body).await,
+            "password" if self.local.is_some() => return self.change_password(v, req, body).await,
+            _ => {}
+        }
         let Some((prov, action)) = rest.split_once('/') else {
             return text(StatusCode::NOT_FOUND, "not found\n");
         };
@@ -347,11 +416,16 @@ impl AdminAuth {
         let state = random_b64(32);
         let verifier = random_b64(32);
         let challenge = b64url(&sha(verifier.as_bytes()));
+        let nonce = if provider.uses_nonce() {
+            random_b64(32)
+        } else {
+            String::new()
+        };
         let now = (self.clock)();
         {
             let mut p = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
             if p.len() >= MAX_PENDING {
-                p.retain(|_, exp| *exp > now);
+                p.retain(|_, (exp, _)| *exp > now);
             }
             if p.len() >= MAX_PENDING {
                 return api_error(
@@ -360,16 +434,22 @@ impl AdminAuth {
                     "too many pending logins",
                 );
             }
-            p.insert(sha(state.as_bytes()), now + OAUTH_TTL_MS);
+            p.insert(
+                sha(state.as_bytes()),
+                (now + OAUTH_TTL_MS, flow_binding(&verifier, &nonce)),
+            );
         }
         let mut r = text(StatusCode::FOUND, "");
-        if let Ok(loc) = HeaderValue::from_str(&provider.authorize_url(&state, &challenge)) {
+        if let Ok(loc) = HeaderValue::from_str(&provider.authorize_url(&state, &challenge, &nonce))
+        {
             r.headers_mut().insert(LOCATION, loc);
         }
-        with_cookie(
-            r,
-            &format!("{OAUTH_COOKIE}={state}.{verifier}{OAUTH_SET_ATTRS}"),
-        )
+        let flow = if nonce.is_empty() {
+            format!("{state}.{verifier}")
+        } else {
+            format!("{state}.{verifier}.{nonce}")
+        };
+        with_cookie(r, &format!("{OAUTH_COOKIE}={flow}{OAUTH_SET_ATTRS}"))
     }
 
     async fn callback<B>(
@@ -384,26 +464,32 @@ impl AdminAuth {
         let state = query_get(q, "state").filter(|s| s.len() <= 128);
         let code = query_get(q, "code").filter(|c| !c.is_empty() && c.len() <= 512);
         let flow = cookie(req.headers(), OAUTH_COOKIE).and_then(|c| {
-            c.split_once('.')
-                .map(|(s, ver)| (s.to_owned(), ver.to_owned()))
+            let mut it = c.splitn(3, '.');
+            let (s, ver) = (it.next()?, it.next()?);
+            Some((
+                s.to_owned(),
+                ver.to_owned(),
+                it.next().unwrap_or("").to_owned(),
+            ))
         });
         // State: cookie present and equal (constant time) and still pending server side.
         let state_ok = match (&state, &flow) {
-            (Some(s), Some((cs, _))) => {
+            (Some(s), Some((cs, ver, nonce))) => {
                 let eq: bool = s.as_bytes().ct_eq(cs.as_bytes()).into();
                 let now = (self.clock)();
-                // Only a flow whose cookie matches is consumed, so a forged callback cannot
-                // burn somebody else's pending state.
-                eq && self
-                    .pending
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .remove(&sha(s.as_bytes()))
-                    .is_some_and(|exp| exp > now)
+                let key = sha(s.as_bytes());
+                let bind = flow_binding(ver, nonce);
+                let mut p = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
+                // Only a flow whose cookie matches (state, verifier and nonce) is consumed,
+                // so a forged callback cannot burn somebody else's pending state.
+                eq && p
+                    .get(&key)
+                    .is_some_and(|(_, b)| bool::from(b.as_slice().ct_eq(&bind)))
+                    && p.remove(&key).is_some_and(|(exp, _)| exp > now)
             }
             _ => false,
         };
-        let (Some((_, verifier)), true) = (flow, state_ok) else {
+        let (Some((_, verifier, nonce)), true) = (flow, state_ok) else {
             self.audit(
                 v,
                 "system".into(),
@@ -423,7 +509,7 @@ impl AdminAuth {
             .await;
             return fail(StatusCode::BAD_REQUEST, "login was not completed\n");
         };
-        let ident = match provider.exchange(&code, &verifier).await {
+        let ident = match provider.exchange(&code, &verifier, &nonce).await {
             Ok(i) => i,
             Err(LoginError::Rejected(why)) => {
                 self.audit(
@@ -455,12 +541,14 @@ impl AdminAuth {
             .await;
             return fail(StatusCode::FORBIDDEN, "access denied\n");
         }
-        self.finish_login(v, req.headers(), ident).await
+        self.finish_login(v, req.headers(), ident, Role::Admin, None)
+            .await
     }
 
     fn is_admin(&self, ident: &Identity) -> bool {
         match ident.provider {
             "github" => self.admin_users().contains(&ident.display),
+            "google" => self.admin_emails().contains(&ident.display),
             _ => false,
         }
     }
@@ -470,6 +558,10 @@ impl AdminAuth {
         v: &Visitor,
         headers: &HeaderMap,
         ident: Identity,
+        first_role: Role,
+        // `Some(must_change)` answers the fetch-based local login with JSON; `None` is the
+        // browser redirect of the OAuth flows.
+        json_reply: Option<bool>,
     ) -> Response<Full<Bytes>> {
         let cookie_val = random_b64(32);
         let now = (self.clock)();
@@ -481,7 +573,8 @@ impl AdminAuth {
             identity: ident.key(),
             provider: ident.provider.to_owned(),
             display: Some(ident.display.clone()),
-            first_role: Role::Admin,
+            first_role,
+            must_change: json_reply == Some(true),
             id_sha256: sha(cookie_val.as_bytes()),
             csrf_sha256: sha(csrf_token(&cookie_val).as_bytes()),
             expires_at: now + self.max_ms,
@@ -495,9 +588,18 @@ impl AdminAuth {
         let actor = format!("admin:{}", new.identity);
         match self.db.run(move |c, k| db::login(c, k, &new, &actor)).await {
             Ok(_) => {
-                let mut r = text(StatusCode::SEE_OTHER, "");
-                r.headers_mut()
-                    .insert(LOCATION, HeaderValue::from_static("/admin/"));
+                let r = match json_reply {
+                    Some(m) => json(
+                        StatusCode::OK,
+                        &serde_json::json!({ "ok": true, "must_change": m }),
+                    ),
+                    None => {
+                        let mut r = text(StatusCode::SEE_OTHER, "");
+                        r.headers_mut()
+                            .insert(LOCATION, HeaderValue::from_static("/admin/"));
+                        r
+                    }
+                };
                 let r = with_cookie(
                     r,
                     &format!("{SESSION_COOKIE}={cookie_val}{SESSION_SET_ATTRS}"),
@@ -509,6 +611,280 @@ impl AdminAuth {
                 with_cookie(
                     text(StatusCode::INTERNAL_SERVER_ERROR, "internal error\n"),
                     &clear_oauth(),
+                )
+            }
+        }
+    }
+
+    // ---------------------------------------------------------------- local login
+
+    /// `(PHC hash, must_change)` for `username`, or `None` for an unknown or disabled user.
+    /// The super admin falls back to the bootstrap hash file until a database hash exists.
+    async fn credential_for(&self, username: &str) -> Result<Option<(String, bool)>, ()> {
+        let Some(local) = &self.local else {
+            return Ok(None);
+        };
+        if !creds::valid_username(username) {
+            return Ok(None);
+        }
+        let u = username.to_owned();
+        let row = self
+            .db
+            .run(move |c, _| creds::get(c, &u))
+            .await
+            .map_err(|e| tracing::error!(error = %e, "local credential lookup failed"))?;
+        Ok(match row {
+            Some(r) if r.disabled => None,
+            Some(r) => Some((r.phc, r.must_change)),
+            None if username == creds::SUPER_USER => local.file_phc().map(|p| (p.to_owned(), true)),
+            None => None,
+        })
+    }
+
+    async fn local_login<B>(
+        &self,
+        v: &Visitor,
+        req: &Request<B>,
+        body: &Bytes,
+    ) -> Response<Full<Bytes>> {
+        let Some(local) = &self.local else {
+            return text(StatusCode::NOT_FOUND, "not found\n");
+        };
+        if req.method() != Method::POST {
+            return text(StatusCode::METHOD_NOT_ALLOWED, "method not allowed\n");
+        }
+        if !self.login_allowed(v.ip) {
+            return api_error(
+                StatusCode::TOO_MANY_REQUESTS,
+                "rate_limited",
+                "too many login attempts",
+            );
+        }
+        if !Self::origin_ok(v, req.headers()) || !is_json(req.headers()) {
+            self.audit(
+                v,
+                "system".into(),
+                "login_denied",
+                serde_json::json!({ "reason": "origin" }),
+            )
+            .await;
+            return api_error(
+                StatusCode::FORBIDDEN,
+                "csrf",
+                "missing or invalid Origin or content type",
+            );
+        }
+        #[derive(serde::Deserialize)]
+        struct Body {
+            username: String,
+            password: String,
+        }
+        let Ok(b) = serde_json::from_slice::<Body>(body) else {
+            return api_error(StatusCode::BAD_REQUEST, "bad_request", "invalid JSON body");
+        };
+        let username = b.username.trim().to_ascii_lowercase();
+        if username.len() > 64 || b.password.len() > localpw::MAX_PASSWORD_BYTES {
+            return api_error(StatusCode::BAD_REQUEST, "bad_request", "value too long");
+        }
+        let shown = if creds::valid_username(&username) {
+            username.as_str()
+        } else {
+            "invalid"
+        };
+        let now = (self.clock)();
+        if local.is_locked(&username, now) {
+            self.audit(
+                v,
+                "system".into(),
+                "login_failed",
+                serde_json::json!({ "reason": "locked", "username": shown }),
+            )
+            .await;
+            return api_error(
+                StatusCode::TOO_MANY_REQUESTS,
+                "locked",
+                "too many failed attempts, try again later",
+            );
+        }
+        let Ok(cred) = self.credential_for(&username).await else {
+            return api_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internal",
+                "internal error",
+            );
+        };
+        let ok = local
+            .verify(cred.as_ref().map(|c| c.0.clone()), b.password)
+            .await;
+        let (true, Some((_, must_change))) = (ok, cred) else {
+            let tripped = local.record_failure(&username, now);
+            self.audit(
+                v,
+                "system".into(),
+                "login_failed",
+                serde_json::json!({ "reason": "bad_credentials", "username": shown }),
+            )
+            .await;
+            if tripped {
+                self.audit(
+                    v,
+                    "system".into(),
+                    "login_locked",
+                    serde_json::json!({ "username": shown, "minutes": localpw::LOCK_MS / 60_000 }),
+                )
+                .await;
+            }
+            return api_error(
+                StatusCode::UNAUTHORIZED,
+                "invalid_credentials",
+                "invalid username or password",
+            );
+        };
+        local.clear(&username);
+        let role = if username == creds::SUPER_USER {
+            Role::Admin
+        } else {
+            Role::Viewer
+        };
+        let ident = Identity {
+            provider: "local",
+            subject: username.clone(),
+            display: username,
+        };
+        self.finish_login(v, req.headers(), ident, role, Some(must_change))
+            .await
+    }
+
+    async fn change_password<B>(
+        &self,
+        v: &Visitor,
+        req: &Request<B>,
+        body: &Bytes,
+    ) -> Response<Full<Bytes>> {
+        let Some(local) = &self.local else {
+            return text(StatusCode::NOT_FOUND, "not found\n");
+        };
+        if req.method() != Method::POST {
+            return text(StatusCode::METHOD_NOT_ALLOWED, "method not allowed\n");
+        }
+        let a = match self.authenticate(v, req).await {
+            Ok(a) => a,
+            Err(d) => return denied_response(d),
+        };
+        if !self.csrf_ok(v, req, &a) || !is_json(req.headers()) {
+            return api_error(
+                StatusCode::FORBIDDEN,
+                "csrf",
+                "missing or invalid CSRF token or Origin",
+            );
+        }
+        if !self.login_allowed(v.ip) {
+            return api_error(
+                StatusCode::TOO_MANY_REQUESTS,
+                "rate_limited",
+                "too many login attempts",
+            );
+        }
+        let Some(username) = a.identity.strip_prefix("local:") else {
+            return forbidden();
+        };
+        #[derive(serde::Deserialize)]
+        struct Body {
+            current: String,
+            new: String,
+        }
+        let Ok(b) = serde_json::from_slice::<Body>(body) else {
+            return api_error(StatusCode::BAD_REQUEST, "bad_request", "invalid JSON body");
+        };
+        if b.current.len() > localpw::MAX_PASSWORD_BYTES
+            || b.new.len() > localpw::MAX_PASSWORD_BYTES
+        {
+            return api_error(StatusCode::BAD_REQUEST, "bad_request", "value too long");
+        }
+        if b.new.chars().count() < localpw::MIN_PASSWORD_CHARS {
+            return api_error(
+                StatusCode::BAD_REQUEST,
+                "weak_password",
+                "new password must be at least 12 characters",
+            );
+        }
+        if b.new == b.current {
+            return api_error(
+                StatusCode::BAD_REQUEST,
+                "weak_password",
+                "new password must differ from the current one",
+            );
+        }
+        let now = (self.clock)();
+        if local.is_locked(username, now) {
+            return api_error(
+                StatusCode::TOO_MANY_REQUESTS,
+                "locked",
+                "too many failed attempts, try again later",
+            );
+        }
+        let actor = format!("admin:{}", a.identity);
+        let Ok(cred) = self.credential_for(username).await else {
+            return api_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internal",
+                "internal error",
+            );
+        };
+        let ok = local
+            .verify(cred.as_ref().map(|c| c.0.clone()), b.current)
+            .await;
+        if !ok || cred.is_none() {
+            let tripped = local.record_failure(username, now);
+            self.audit(
+                v,
+                actor.clone(),
+                "password.change_failed",
+                serde_json::json!({ "reason": "bad_current" }),
+            )
+            .await;
+            if tripped {
+                self.audit(
+                    v,
+                    actor,
+                    "login_locked",
+                    serde_json::json!({ "minutes": localpw::LOCK_MS / 60_000 }),
+                )
+                .await;
+            }
+            return api_error(
+                StatusCode::FORBIDDEN,
+                "invalid_credentials",
+                "current password is wrong",
+            );
+        }
+        local.clear(username);
+        let new = b.new;
+        let Ok(Ok(phc)) = tokio::task::spawn_blocking(move || localpw::hash_password(&new)).await
+        else {
+            tracing::error!("password hashing failed");
+            return api_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internal",
+                "internal error",
+            );
+        };
+        let (user, keep, ip) = (username.to_owned(), a.id_hash, self.audit_ip(v.ip));
+        match self
+            .db
+            .run(move |c, k| creds::change_password(c, k, &user, &phc, &keep, now, ip.as_deref()))
+            .await
+        {
+            Ok(ended) => json(
+                StatusCode::OK,
+                &serde_json::json!({ "ok": true, "sessions_ended": ended }),
+            ),
+            Err(e) => {
+                tracing::error!(error = %e, "password change failed to persist");
+                api_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "internal",
+                    "internal error",
                 )
             }
         }
@@ -567,6 +943,11 @@ impl AdminAuth {
                 .display
                 .as_deref()
                 .is_some_and(|l| self.admin_users().contains(l)),
+            (Some(_), "google") => !row
+                .display
+                .as_deref()
+                .is_some_and(|e| self.admin_emails().contains(e)),
+            (Some(_), "local") => self.local.is_none(),
             _ => false,
         };
         if revoked {
@@ -593,12 +974,12 @@ impl AdminAuth {
             csrf_hash: row.csrf_sha256,
             csrf_token: csrf_token(&sid),
             expires_at: row.expires_at.min(now + self.idle_ms),
+            must_change: row.must_change,
         })
     }
 
-    /// Mutating requests need `Origin` equal to the console origin and the session's CSRF token.
-    fn csrf_ok<B>(&self, v: &Visitor, req: &Request<B>, a: &Authed) -> bool {
-        let h = req.headers();
+    /// `Origin` is present and equals the console origin.
+    fn origin_ok(v: &Visitor, h: &HeaderMap) -> bool {
         let Some(host) = h.get(HOST).and_then(|x| x.to_str().ok()) else {
             return false;
         };
@@ -607,10 +988,15 @@ impl AdminAuth {
             if v.https { "https" } else { "http" },
             host.trim()
         );
-        let origin_ok = h
-            .get(ORIGIN)
+        h.get(ORIGIN)
             .and_then(|x| x.to_str().ok())
-            .is_some_and(|o| o.eq_ignore_ascii_case(&expected));
+            .is_some_and(|o| o.eq_ignore_ascii_case(&expected))
+    }
+
+    /// Mutating requests need `Origin` equal to the console origin and the session's CSRF token.
+    fn csrf_ok<B>(&self, v: &Visitor, req: &Request<B>, a: &Authed) -> bool {
+        let h = req.headers();
+        let origin_ok = Self::origin_ok(v, h);
         let token_ok = h
             .get(CSRF_HEADER)
             .and_then(|x| x.to_str().ok())
@@ -626,21 +1012,7 @@ impl AdminAuth {
     ) -> Response<Full<Bytes>> {
         let a = match self.authenticate(v, req).await {
             Ok(a) => a,
-            Err(Denied::Unauthorized(clear)) => {
-                let r = super::api_unauthorized();
-                return if clear.is_some() {
-                    with_cookie(r, &clear_session())
-                } else {
-                    r
-                };
-            }
-            Err(Denied::Internal) => {
-                return api_error(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "internal",
-                    "internal error",
-                );
-            }
+            Err(d) => return denied_response(d),
         };
         let m = req.method();
         if *m != Method::GET && *m != Method::HEAD && !self.csrf_ok(v, req, &a) {
@@ -648,6 +1020,18 @@ impl AdminAuth {
                 StatusCode::FORBIDDEN,
                 "csrf",
                 "missing or invalid CSRF token or Origin",
+            );
+        }
+        if a.must_change
+            && !matches!(
+                (m.as_str(), path),
+                ("GET", "/session") | ("POST", "/logout")
+            )
+        {
+            return api_error(
+                StatusCode::FORBIDDEN,
+                "password_change_required",
+                "change your password first",
             );
         }
         match perm::lookup(m, path) {
@@ -673,7 +1057,7 @@ impl AdminAuth {
                 "identity": a.identity,
                 "role": a.role.as_str(),
                 "permissions": a.perms.list(a.role),
-                "must_change": false,
+                "must_change": a.must_change,
                 "csrf_token": a.csrf_token,
                 "expires_at": a.expires_at,
                 "server": { "version": env!("CARGO_PKG_VERSION"), "domain": self.domain },
@@ -704,6 +1088,39 @@ impl AdminAuth {
             );
         }
         with_cookie(text(StatusCode::NO_CONTENT, ""), &clear_session())
+    }
+}
+
+/// Binds the cookie-borne PKCE verifier and nonce to the server-side pending state.
+fn flow_binding(verifier: &str, nonce: &str) -> [u8; 32] {
+    sha(format!("{verifier}.{nonce}").as_bytes())
+}
+
+fn is_json(h: &HeaderMap) -> bool {
+    h.get(hyper::header::CONTENT_TYPE)
+        .and_then(|x| x.to_str().ok())
+        .is_some_and(|c| {
+            c.trim()
+                .to_ascii_lowercase()
+                .starts_with("application/json")
+        })
+}
+
+fn denied_response(d: Denied) -> Response<Full<Bytes>> {
+    match d {
+        Denied::Unauthorized(clear) => {
+            let r = super::api_unauthorized();
+            if clear.is_some() {
+                with_cookie(r, &clear_session())
+            } else {
+                r
+            }
+        }
+        Denied::Internal => api_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal",
+            "internal error",
+        ),
     }
 }
 

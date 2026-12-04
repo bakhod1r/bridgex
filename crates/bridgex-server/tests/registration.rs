@@ -619,8 +619,8 @@ async fn panel_token_create_use_revoke_and_never_stored() {
     assert!(o.hostname.ends_with(DOMAIN));
     // Near-miss tokens fail.
     let mut wrong = t.plaintext.clone();
-    wrong.pop();
-    wrong.push('0');
+    let last = wrong.pop().unwrap();
+    wrong.push(if last == '0' { '1' } else { '0' });
     denied(open(e.control, None, &wrong).await);
     // Plaintext appears nowhere in the database files or audit rows.
     drop(_c);

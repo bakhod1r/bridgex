@@ -4,6 +4,7 @@
 
 pub mod admin;
 pub mod audit;
+pub mod local;
 pub mod retention;
 pub mod rollup;
 pub mod users;
@@ -46,6 +47,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("migrations/0002_audit_anchor.sql"),
     include_str!("migrations/0003_admin_auth.sql"),
     include_str!("migrations/0004_users_role.sql"),
+    include_str!("migrations/0005_local_credentials.sql"),
 ];
 
 /// Store failures.
@@ -254,7 +256,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(dir.path()).unwrap();
         let conn = store.writer_connection().unwrap();
-        assert_eq!(user_version(&conn).unwrap(), 4);
+        assert_eq!(user_version(&conn).unwrap(), 5);
         let tables = names(&conn, "table");
         for t in [
             "users",
@@ -317,7 +319,7 @@ mod tests {
         let store = Store::open(dir.path()).unwrap();
         assert_eq!(
             user_version(&store.writer_connection().unwrap()).unwrap(),
-            4
+            5
         );
         assert!(!dir.path().join("bridgex.db.pre-v1.bak").exists());
     }
@@ -337,7 +339,7 @@ mod tests {
             err,
             StoreError::NewerSchema {
                 found: 99,
-                supported: 4
+                supported: 5
             }
         ));
         assert!(err.to_string().contains("newer"));
@@ -353,19 +355,20 @@ mod tests {
             .execute("INSERT INTO meta VALUES ('k','v')", [])
             .unwrap();
         drop(store);
-        let v5 = [
+        let v6 = [
             MIGRATIONS[0],
             MIGRATIONS[1],
             MIGRATIONS[2],
             MIGRATIONS[3],
+            MIGRATIONS[4],
             "CREATE TABLE extra (x INTEGER);",
         ];
-        let store = Store::open_with(dir.path(), &v5).unwrap();
+        let store = Store::open_with(dir.path(), &v6).unwrap();
         let conn = store.writer_connection().unwrap();
-        assert_eq!(user_version(&conn).unwrap(), 5);
+        assert_eq!(user_version(&conn).unwrap(), 6);
         assert!(names(&conn, "table").contains(&"extra".to_owned()));
-        let bak = Connection::open(dir.path().join("bridgex.db.pre-v4.bak")).unwrap();
-        assert_eq!(user_version(&bak).unwrap(), 4);
+        let bak = Connection::open(dir.path().join("bridgex.db.pre-v5.bak")).unwrap();
+        assert_eq!(user_version(&bak).unwrap(), 5);
         let v: String = bak
             .query_row("SELECT v FROM meta WHERE k='k'", [], |r| r.get(0))
             .unwrap();
@@ -377,12 +380,13 @@ mod tests {
     fn stale_backup_is_replaced_and_failed_migration_rolls_back() {
         let dir = tempfile::tempdir().unwrap();
         Store::open(dir.path()).unwrap();
-        std::fs::write(dir.path().join("bridgex.db.pre-v4.bak"), b"stale").unwrap();
+        std::fs::write(dir.path().join("bridgex.db.pre-v5.bak"), b"stale").unwrap();
         let bad = [
             MIGRATIONS[0],
             MIGRATIONS[1],
             MIGRATIONS[2],
             MIGRATIONS[3],
+            MIGRATIONS[4],
             "CREATE TABLE ok (x); THIS IS NOT SQL;",
         ];
         assert!(Store::open_with(dir.path(), &bad).is_err());
@@ -390,12 +394,12 @@ mod tests {
             .unwrap()
             .writer_connection()
             .unwrap();
-        assert_eq!(user_version(&conn).unwrap(), 4);
+        assert_eq!(user_version(&conn).unwrap(), 5);
         assert!(!names(&conn, "table").contains(&"ok".to_owned()));
-        let bak = Connection::open(dir.path().join("bridgex.db.pre-v4.bak")).unwrap();
+        let bak = Connection::open(dir.path().join("bridgex.db.pre-v5.bak")).unwrap();
         assert_eq!(
             user_version(&bak).unwrap(),
-            4,
+            5,
             "stale file replaced by real backup"
         );
     }
@@ -454,7 +458,7 @@ mod tests {
         drop((conn, store));
         let store = Store::open(dir.path()).unwrap();
         let conn = store.writer_connection().unwrap();
-        assert_eq!(user_version(&conn).unwrap(), 4);
+        assert_eq!(user_version(&conn).unwrap(), 5);
         assert!(dir.path().join("bridgex.db.pre-v1.bak").exists());
         let rep = audit::verify_chain(&conn, None).unwrap();
         assert!(rep.ok() && rep.rows == 2);

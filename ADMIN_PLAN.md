@@ -972,7 +972,7 @@ helpers, CSRF middleware, Origin check, per-IP login limiter, `GET /admin/api/se
 logout, audit rows (`login`, `login_denied`, `logout`), admin-list reload on SIGHUP.
 Acceptance: `admin_auth.rs` (§14) all cases; security checklist rows marked A4.
 
-A4 as built (GitHub path; Google OIDC and local login are A4b): the session identity is
+A4 as built (GitHub path; Google OIDC and local login are A4b, see the A4b paragraph below): the session identity is
 `github:<numeric id>` (the allow-list matches the login, which is kept in `admin_identities.display`
 and re-checked on every request). Migration 0003 adds `admin_identities` (identity, provider,
 display, role) and renames `admin_sessions.login` to `identity` and adds `bound_ip` (0001 had the
@@ -982,6 +982,38 @@ hash is stored. Logout is `POST /admin/api/logout`. Routes in the §7a table who
 exist yet pass authorization and answer 501 `not_implemented`. `meta.role_perms` is read with
 defaults when absent (no seed row). Extra audit actions: `session.revoked`. Config:
 `admin.login_global_per_min`.
+
+A4b as built (Google OIDC and local login). Differences from the §7b/§7c text are deliberate:
+- Local login: `POST /admin/auth/local` (JSON `{username,password}`, `Origin` must equal the console
+  origin and the content type must be JSON; there is no session yet, so no CSRF token). The super
+  admin is username `super`, identity `local:super`, role admin. Until a password change the hash
+  comes from `super_admin_password_hash_file` (argon2id PHC, mode 0600, read once at startup; other
+  algorithms or a memory cost above 1 GiB refuse startup) and the session has `must_change`. The
+  setup-token flow of §7b is not built. Migration 0005 adds `admin_credentials` (identity,
+  username, phc, must_change, disabled) and `admin_sessions.must_change`; the database hash
+  overrides the file hash from the first change, so the bootstrap password stops working. Hashes
+  written by the server use m=19456, t=2, p=1; rehash on login is not built.
+- Lockout is per submitted username (known or not, so the response never reveals existence): 5
+  failures lock it for 15 minutes (429 `locked`, password not checked), kept in memory (a restart
+  clears it). Unknown, disabled and wrong-password logins all run one argon2 verify (unknown ones
+  against a startup-generated dummy hash) and answer the same 401. Per-IP and global limits are the
+  existing `login_per_min` / `login_global_per_min`. Audit: `login`, `login_failed`
+  (`bad_credentials`|`locked`), `login_locked`, `login_denied` (`origin`), `password.change`,
+  `password.change_failed`; never password material.
+- `must_change` sessions get 403 `password_change_required` on every console API route except
+  `GET /session` (so the SPA can tell) and `POST /logout`, plus `POST /admin/auth/password`
+  (`{current,new}`, session + CSRF header + Origin, new >= 12 chars and different, the current
+  password counts toward the lockout). A change keeps the calling session (not rotated), clears its
+  flag and deletes the identity's other sessions. Local sessions die when `local_login` is turned off.
+- Local users: store functions `store::local::{create_user,set_disabled}` (audited
+  `local_user.create|disable|enable`; created users start with `must_change`); HTTP routes arrive
+  with A6.
+- Google: discovery (`/.well-known/openid-configuration`, issuer must equal `google_oauth_base`) gives
+  the token endpoint and JWKS URI, cached 1 h, JWKS refetched on an unknown `kid` at most every 30 s.
+  The oauth cookie is `state.verifier.nonce`; the pending server-side entry also stores
+  `sha256(verifier.nonce)`, so a cookie with the right state but altered verifier or nonce is refused
+  without burning the flow. Allow-list: lowercased `admin_emails` (reloaded on `SIGHUP`), identity
+  `google:<sub>`, display = email, re-checked on every request. `google_hd` is not implemented.
 
 ### A5 — Registration gate, panel tokens, quotas, reserved names, blocks
 Tasks: §6 in full: `GatedAuth`, `DbTokenAuth`, snapshots, identity mode for GitHub with

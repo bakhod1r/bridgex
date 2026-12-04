@@ -2,6 +2,8 @@
 //! round trip against a mock GitHub, sessions, cookies, CSRF/Origin, rate limits, the role
 //! table and secret hygiene. The browser is simulated with raw HTTP over the public listener,
 //! behind a "trusted proxy" so the requests count as HTTPS and carry a chosen client IP.
+//! Phase A4b adds local username/password login and Google OIDC (mock token, discovery and
+//! JWKS endpoints; ID tokens are signed with RSA keys generated offline in `tests/fixtures`).
 
 mod common;
 
@@ -12,6 +14,8 @@ use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use argon2::password_hash::{PasswordHasher, SaltString};
+use argon2::{Algorithm, Argon2, Params, Version};
 use bridgex_server::store::{admin as sdb, Store};
 use bridgex_server::{Config, RunningServer, TokenFileAuth};
 use common::{raw_request, status, DOMAIN};
@@ -24,6 +28,11 @@ const CLIENT_SECRET: &str = "the-secret";
 const SESSION: &str = "__Host-bx_session";
 const OAUTH: &str = "__Host-bx_oauth";
 const IP: &str = "203.0.113.9";
+const BOOT_PW: &str = "bootstrap-password-1";
+const GOOGLE_ID: &str = "gcid";
+const GOOGLE_EMAIL: &str = "gadmin@example.com";
+const KEY1: &[u8] = include_bytes!("fixtures/google_test_key_1.pk8");
+const KEY2: &[u8] = include_bytes!("fixtures/google_test_key_2.pk8");
 
 // ------------------------------------------------------------------ helpers
 
@@ -90,6 +99,42 @@ fn now_ms() -> i64 {
     .unwrap()
 }
 
+// ------------------------------------------------------------------ RSA test keys
+
+fn rsa_pair(der: &[u8]) -> ring::signature::RsaKeyPair {
+    ring::signature::RsaKeyPair::from_pkcs8(der).unwrap()
+}
+
+/// `(n, e)` big-endian.
+fn rsa_components(der: &[u8]) -> (Vec<u8>, Vec<u8>) {
+    let kp = rsa_pair(der);
+    let c: ring::signature::RsaPublicKeyComponents<Vec<u8>> = kp.public().into();
+    (c.n, c.e)
+}
+
+/// A compact RS256 JWT over `claims` signed with `der`.
+fn jwt(der: &[u8], kid: &str, claims: &serde_json::Value) -> String {
+    let h = b64(serde_json::json!({"alg":"RS256","typ":"JWT","kid":kid})
+        .to_string()
+        .as_bytes());
+    let p = b64(claims.to_string().as_bytes());
+    let input = format!("{h}.{p}");
+    let kp = rsa_pair(der);
+    let mut sig = vec![0u8; kp.public().modulus_len()];
+    kp.sign(
+        &ring::signature::RSA_PKCS1_SHA256,
+        &ring::rand::SystemRandom::new(),
+        input.as_bytes(),
+        &mut sig,
+    )
+    .unwrap();
+    format!("{input}.{}", b64(&sig))
+}
+
+fn unix_secs() -> i64 {
+    now_ms() / 1000
+}
+
 // ------------------------------------------------------------------ mock GitHub
 
 struct Grant {
@@ -103,9 +148,20 @@ struct Mock {
     grants: Arc<Mutex<HashMap<String, Grant>>>,
     forms: Arc<Mutex<Vec<HashMap<String, String>>>>,
     exchanges: Arc<AtomicUsize>,
+    /// Google: code -> (PKCE challenge, finished id_token).
+    ggrants: Arc<Mutex<HashMap<String, (String, String)>>>,
+    gforms: Arc<Mutex<Vec<HashMap<String, String>>>>,
+    token_calls: Arc<AtomicUsize>,
 }
 
 impl Mock {
+    fn google_grant(&self, code: &str, challenge: &str, id_token: &str) {
+        self.ggrants
+            .lock()
+            .unwrap()
+            .insert(code.to_owned(), (challenge.to_owned(), id_token.to_owned()));
+    }
+
     fn grant(&self, code: &str, login: &str, id: u64, challenge: &str) {
         self.grants.lock().unwrap().insert(
             code.to_owned(),
@@ -125,6 +181,24 @@ async fn spawn_mock() -> Mock {
     let tokens: Arc<Mutex<HashMap<String, (String, u64)>>> = Arc::default();
     let forms: Arc<Mutex<Vec<HashMap<String, String>>>> = Arc::default();
     let exchanges = Arc::new(AtomicUsize::new(0));
+    let ggrants: Arc<Mutex<HashMap<String, (String, String)>>> = Arc::default();
+    let gforms: Arc<Mutex<Vec<HashMap<String, String>>>> = Arc::default();
+    let token_calls = Arc::new(AtomicUsize::new(0));
+    let base = format!("http://{addr}");
+    let jwks = {
+        let c = rsa_components(KEY1);
+        format!(
+            r#"{{"keys":[{{"kty":"RSA","kid":"k1","alg":"RS256","use":"sig","n":"{}","e":"{}"}}]}}"#,
+            b64(&c.0),
+            b64(&c.1)
+        )
+    };
+    let (gg, gf, tc) = (
+        Arc::clone(&ggrants),
+        Arc::clone(&gforms),
+        Arc::clone(&token_calls),
+    );
+    let gbase = base.clone();
     let (g, t, f, x) = (
         Arc::clone(&grants),
         Arc::clone(&tokens),
@@ -142,6 +216,8 @@ async fn spawn_mock() -> Mock {
                 Arc::clone(&f),
                 Arc::clone(&x),
             );
+            let (gg, gf, tc) = (Arc::clone(&gg), Arc::clone(&gf), Arc::clone(&tc));
+            let (gbase, jwks) = (gbase.clone(), jwks.clone());
             tokio::spawn(async move {
                 let mut buf = Vec::new();
                 let mut chunk = [0u8; 2048];
@@ -197,6 +273,37 @@ async fn spawn_mock() -> Mock {
                             _ => (200, r#"{"error":"bad_verification_code"}"#.to_owned()),
                         }
                     }
+                    ("GET", "/.well-known/openid-configuration") => (
+                        200,
+                        format!(
+                            r#"{{"issuer":"{gbase}","token_endpoint":"{gbase}/token","jwks_uri":"{gbase}/jwks"}}"#
+                        ),
+                    ),
+                    ("GET", "/jwks") => (200, jwks.clone()),
+                    ("POST", "/token") => {
+                        tc.fetch_add(1, Ordering::SeqCst);
+                        let fm = form(&body);
+                        gf.lock().unwrap().push(fm.clone());
+                        let grant = fm.get("code").and_then(|c| gg.lock().unwrap().remove(c));
+                        let ok = fm.get("client_id").map(String::as_str) == Some(GOOGLE_ID)
+                            && fm.get("client_secret").map(String::as_str) == Some(CLIENT_SECRET)
+                            && fm.get("grant_type").map(String::as_str)
+                                == Some("authorization_code");
+                        match grant {
+                            Some((ch, tok))
+                                if ok
+                                    && fm
+                                        .get("code_verifier")
+                                        .is_some_and(|v| b64(&sha(v.as_bytes())) == ch) =>
+                            {
+                                (
+                                    200,
+                                    format!(r#"{{"id_token":"{tok}","token_type":"Bearer"}}"#),
+                                )
+                            }
+                            _ => (400, r#"{"error":"invalid_grant"}"#.to_owned()),
+                        }
+                    }
                     ("GET", "/user") => {
                         let bearer = head.lines().find_map(|l| {
                             l.to_ascii_lowercase()
@@ -222,10 +329,13 @@ async fn spawn_mock() -> Mock {
         }
     });
     Mock {
-        base: format!("http://{addr}"),
+        base,
         grants,
         forms,
         exchanges,
+        ggrants,
+        gforms,
+        token_calls,
     }
 }
 
@@ -283,8 +393,38 @@ fn base_config(dir: &Path, mock_base: &str) -> Config {
     cfg.admin.github_client_secret_file = Some(write_secret(dir, 0o600));
     cfg.admin.github_oauth_base = mock_base.to_owned();
     cfg.github.api_base = mock_base.to_owned();
+    cfg.admin.google_client_id = GOOGLE_ID.into();
+    cfg.admin.google_client_secret_file = Some(dir.join("secret"));
+    cfg.admin.google_oauth_base = mock_base.to_owned();
+    cfg.admin.admin_emails = vec![GOOGLE_EMAIL.into()];
+    cfg.admin.local_login = true;
+    cfg.admin.super_admin_password_hash_file = Some(write_hash(dir, BOOT_PW));
     cfg.trusted_proxies = vec!["127.0.0.1/32".parse().unwrap()];
     cfg
+}
+
+/// A deliberately cheap Argon2id hash (the server verifies with the parameters in the string).
+fn cheap_hash(pw: &str) -> String {
+    let salt = SaltString::encode_b64(&[7u8; 16]).unwrap();
+    Argon2::new(
+        Algorithm::Argon2id,
+        Version::V0x13,
+        Params::new(1024, 1, 1, None).unwrap(),
+    )
+    .hash_password(pw.as_bytes(), &salt)
+    .unwrap()
+    .to_string()
+}
+
+fn write_hash(dir: &Path, pw: &str) -> PathBuf {
+    let p = dir.join("super.hash");
+    std::fs::write(&p, format!("{}\n", cheap_hash(pw))).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    p
 }
 
 fn token_auth() -> Arc<TokenFileAuth> {
@@ -1342,4 +1482,663 @@ async fn client_secret_file_permissions_are_enforced_at_startup() {
     assert!(r
         .err()
         .is_some_and(|e| e.to_string().contains("github client secret")));
+}
+
+// ------------------------------------------------------------------ A4b: local login
+
+async fn post_json(e: &Env, path: &str, headers: &[(&str, &str)], body: &str) -> String {
+    let has = |n: &str| headers.iter().any(|(k, _)| k.eq_ignore_ascii_case(n));
+    let mut s = format!("POST {path} HTTP/1.1\r\nHost: {DOMAIN}\r\nX-Forwarded-Proto: https\r\n");
+    if !has("x-forwarded-for") {
+        s.push_str(&format!("X-Forwarded-For: {IP}\r\n"));
+    }
+    if !has("content-type") {
+        s.push_str("Content-Type: application/json\r\n");
+    }
+    for (k, v) in headers {
+        s.push_str(&format!("{k}: {v}\r\n"));
+    }
+    s.push_str(&format!(
+        "Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    ));
+    raw_request(e.http, &[s.as_bytes()]).await
+}
+
+async fn local_login_from(e: &Env, user: &str, pw: &str, ip: &str) -> String {
+    let o = origin();
+    post_json(
+        e,
+        "/admin/auth/local",
+        &[("Origin", &o), ("X-Forwarded-For", ip)],
+        &serde_json::json!({ "username": user, "password": pw }).to_string(),
+    )
+    .await
+}
+
+async fn local_login(e: &Env, user: &str, pw: &str) -> String {
+    local_login_from(e, user, pw, IP).await
+}
+
+fn sid_of(r: &str) -> String {
+    cookie_value(&set_cookie(r, SESSION).expect("session cookie"))
+}
+
+async fn change_pw(e: &Env, sid: &str, current: &str, new: &str) -> String {
+    let (cookie, csrf, o) = (format!("{SESSION}={sid}"), csrf_of(sid), origin());
+    post_json(
+        e,
+        "/admin/auth/password",
+        &[("Cookie", &cookie), ("X-CSRF-Token", &csrf), ("Origin", &o)],
+        &serde_json::json!({ "current": current, "new": new }).to_string(),
+    )
+    .await
+}
+
+async fn api_get(e: &Env, sid: &str, path: &str) -> String {
+    send(e, "GET", path, &[("Cookie", &format!("{SESSION}={sid}"))]).await
+}
+
+/// Many sign-ins from one address in one test: lift the per-IP and global caps.
+fn roomy_limits(c: &mut Config) {
+    c.admin.login_per_min = 1000;
+    c.admin.login_global_per_min = 100_000;
+}
+
+const NEW_PW: &str = "a-brand-new-passphrase";
+
+#[tokio::test]
+async fn local_bootstrap_login_forces_password_change_then_db_hash_wins() {
+    let logs = capture_logs();
+    let e = env(|_| {}).await;
+    let r = local_login(&e, "Super", BOOT_PW).await;
+    assert_eq!(status(&r), 200, "{r}");
+    assert_eq!(
+        body_json(&r),
+        serde_json::json!({"ok": true, "must_change": true})
+    );
+    let sess = set_cookie(&r, SESSION).unwrap();
+    let sid = cookie_value(&sess);
+    assert_eq!(
+        sess,
+        format!("{SESSION}={sid}; Secure; HttpOnly; SameSite=Strict; Path=/")
+    );
+    // A second bootstrap session, to prove a password change ends the others.
+    let other = sid_of(&local_login(&e, "super", BOOT_PW).await);
+
+    let s = body_json(&get_session(&e, &sid).await);
+    assert_eq!(s["identity"], "local:super");
+    assert_eq!(s["role"], "admin");
+    assert_eq!(s["must_change"], true);
+
+    // Gate: every console API call except session/logout/password answers 403.
+    for (m, p) in [
+        ("GET", "/admin/api/tunnels"),
+        ("GET", "/admin/api/stats/summary"),
+    ] {
+        let r = api_get(&e, &sid, p).await;
+        assert_eq!(status(&r), 403, "{m} {p}");
+        assert_eq!(body_json(&r)["error"]["code"], "password_change_required");
+    }
+    let r = mutate(
+        &e,
+        "POST",
+        "/admin/api/live/pause",
+        &sid,
+        Some(&csrf_of(&sid)),
+        Some(&origin()),
+    )
+    .await;
+    assert_eq!(body_json(&r)["error"]["code"], "password_change_required");
+
+    // Change endpoint: CSRF, origin, current password and strength are all enforced.
+    let (cookie, o) = (format!("{SESSION}={sid}"), origin());
+    let body = serde_json::json!({"current": BOOT_PW, "new": NEW_PW}).to_string();
+    let r = post_json(
+        &e,
+        "/admin/auth/password",
+        &[("Cookie", &cookie), ("Origin", &o)],
+        &body,
+    )
+    .await;
+    assert_eq!(status(&r), 403, "no csrf token: {r}");
+    let r = post_json(
+        &e,
+        "/admin/auth/password",
+        &[
+            ("Cookie", &cookie),
+            ("X-CSRF-Token", &csrf_of(&sid)),
+            ("Origin", "https://evil.example"),
+        ],
+        &body,
+    )
+    .await;
+    assert_eq!(status(&r), 403, "foreign origin");
+    let r = change_pw(&e, &sid, "not-the-password", NEW_PW).await;
+    assert_eq!(status(&r), 403, "{r}");
+    assert_eq!(body_json(&r)["error"]["code"], "invalid_credentials");
+    let r = change_pw(&e, &sid, BOOT_PW, "short").await;
+    assert_eq!(body_json(&r)["error"]["code"], "weak_password");
+    let r = change_pw(&e, &sid, BOOT_PW, BOOT_PW).await;
+    assert_eq!(
+        body_json(&r)["error"]["code"],
+        "weak_password",
+        "equal to old"
+    );
+    assert!(
+        !get_session(&e, &sid).await.contains("401 Unauthorized"),
+        "failed attempts keep the session"
+    );
+    let r = change_pw(&e, &sid, BOOT_PW, NEW_PW).await;
+    assert_eq!(status(&r), 200, "{r}");
+    assert_eq!(body_json(&r)["sessions_ended"], 1);
+
+    // This session is free now; the other one is gone.
+    assert_eq!(
+        body_json(&get_session(&e, &sid).await)["must_change"],
+        false
+    );
+    let r = api_get(&e, &sid, "/admin/api/tunnels").await;
+    assert_eq!(status(&r), 501, "past the gate: {r}");
+    assert_eq!(status(&get_session(&e, &other).await), 401);
+    assert_eq!(count_sessions(&e).await, 1);
+
+    // The database hash replaced the file hash: the bootstrap password is dead.
+    assert_eq!(status(&local_login(&e, "super", BOOT_PW).await), 401);
+    let r = local_login(&e, "super", NEW_PW).await;
+    assert_eq!(body_json(&r)["must_change"], false);
+
+    let rows = audit_rows(&e).await;
+    assert_eq!(actions(&rows, "password.change").len(), 1);
+    assert_eq!(actions(&rows, "password.change")[0].0, "admin:local:super");
+    assert_eq!(actions(&rows, "password.change_failed").len(), 1);
+    assert_eq!(actions(&rows, "login").len(), 3);
+    assert_eq!(actions(&rows, "login_failed").len(), 1);
+    // No password material anywhere: logs or audit.
+    let log = String::from_utf8_lossy(&logs.lock().unwrap()).into_owned();
+    for secret in [BOOT_PW, NEW_PW, "not-the-password", "$argon2id$"] {
+        assert!(!log.contains(secret), "log leaks {secret}");
+        assert!(
+            !rows
+                .iter()
+                .any(|r| r.3.contains(secret) || r.0.contains(secret)),
+            "audit leaks {secret}"
+        );
+    }
+    e.shutdown.cancel();
+}
+
+#[tokio::test]
+async fn local_wrong_password_and_unknown_user_look_identical_and_are_audited() {
+    let e = env(|_| {}).await;
+    let wrong = local_login(&e, "super", "wrong-password-here").await;
+    let unknown = local_login(&e, "nobody", "wrong-password-here").await;
+    let weird = local_login(&e, "Bad Name!", "x").await;
+    for r in [&wrong, &unknown, &weird] {
+        assert_eq!(status(r), 401, "{r}");
+        assert!(set_cookie(r, SESSION).is_none());
+    }
+    assert_eq!(body_json(&wrong), body_json(&unknown));
+    assert_eq!(body_json(&wrong), body_json(&weird));
+    assert_eq!(body_json(&wrong)["error"]["code"], "invalid_credentials");
+    let rows = audit_rows(&e).await;
+    let failed = actions(&rows, "login_failed");
+    assert_eq!(failed.len(), 3);
+    assert!(failed.iter().all(|r| r.3.contains("bad_credentials")));
+    assert!(failed[1].3.contains("nobody"));
+    assert!(failed[2].3.contains("invalid"), "{}", failed[2].3);
+    assert_eq!(failed[0].2.as_deref(), Some("203.0.113.0"));
+    assert_eq!(count_sessions(&e).await, 0);
+    // Bad JSON.
+    let o = origin();
+    let r = post_json(&e, "/admin/auth/local", &[("Origin", &o)], "{nope").await;
+    assert_eq!(status(&r), 400);
+    e.shutdown.cancel();
+}
+
+#[tokio::test]
+async fn local_lockout_after_five_failures_applies_to_known_and_unknown_names() {
+    let e = env(roomy_limits).await;
+    for user in ["super", "ghost"] {
+        for _ in 0..5 {
+            assert_eq!(
+                status(&local_login(&e, user, "wrong-password-here").await),
+                401
+            );
+        }
+        let pw = if user == "super" { BOOT_PW } else { "x" };
+        let r = local_login(&e, user, pw).await;
+        assert_eq!(status(&r), 429, "{user}: {r}");
+        assert_eq!(body_json(&r)["error"]["code"], "locked");
+        assert!(set_cookie(&r, SESSION).is_none(), "even the right password");
+        // Still locked just before the 15 minutes pass.
+    }
+    e.advance_mins(14);
+    assert_eq!(
+        status(&local_login_from(&e, "super", BOOT_PW, "198.51.100.7").await),
+        429
+    );
+    e.advance_mins(2);
+    let r = local_login_from(&e, "super", BOOT_PW, "198.51.100.7").await;
+    assert_eq!(status(&r), 200, "lock expired: {r}");
+    let rows = audit_rows(&e).await;
+    assert_eq!(actions(&rows, "login_locked").len(), 2);
+    assert!(actions(&rows, "login_failed")
+        .iter()
+        .any(|r| r.3.contains("locked")));
+    e.shutdown.cancel();
+}
+
+#[tokio::test]
+async fn local_login_is_rate_limited_per_ip_and_globally() {
+    let e = env(|c| c.admin.login_per_min = 3).await;
+    for _ in 0..3 {
+        assert_eq!(status(&local_login(&e, "ghost", "x").await), 401);
+    }
+    let r = local_login(&e, "super", BOOT_PW).await;
+    assert_eq!(status(&r), 429, "{r}");
+    assert_eq!(body_json(&r)["error"]["code"], "rate_limited");
+    assert_eq!(
+        status(&local_login_from(&e, "super", BOOT_PW, "198.51.100.1").await),
+        200,
+        "another address has its own bucket"
+    );
+    e.shutdown.cancel();
+
+    let e = env(|c| {
+        c.admin.login_per_min = 100;
+        c.admin.login_global_per_min = 2;
+    })
+    .await;
+    for ip in ["192.0.2.1", "192.0.2.2"] {
+        assert_eq!(status(&local_login_from(&e, "ghost", "x", ip).await), 401);
+    }
+    let r = local_login_from(&e, "super", BOOT_PW, "192.0.2.3").await;
+    assert_eq!(status(&r), 429, "global cap: {r}");
+    e.shutdown.cancel();
+}
+
+#[tokio::test]
+async fn local_login_requires_origin_json_and_post_and_a_small_body() {
+    let e = env(|_| {}).await;
+    let body = serde_json::json!({"username": "super", "password": BOOT_PW}).to_string();
+    let o = origin();
+    for (name, headers) in [
+        ("no origin", vec![]),
+        ("foreign origin", vec![("Origin", "https://evil.example")]),
+        ("http origin", vec![("Origin", "http://test.local")]),
+        (
+            "form content type",
+            vec![("Origin", o.as_str()), ("Content-Type", "text/plain")],
+        ),
+    ] {
+        let r = post_json(&e, "/admin/auth/local", &headers, &body).await;
+        assert_eq!(status(&r), 403, "{name}: {r}");
+        assert!(set_cookie(&r, SESSION).is_none(), "{name}");
+    }
+    assert!(!actions(&audit_rows(&e).await, "login_denied").is_empty());
+    let r = send(&e, "GET", "/admin/auth/local", &[]).await;
+    assert_eq!(status(&r), 405);
+    let big = format!(
+        r#"{{"username":"super","password":"{}"}}"#,
+        "a".repeat(5000)
+    );
+    let r = post_json(&e, "/admin/auth/local", &[("Origin", &o)], &big).await;
+    assert_eq!(status(&r), 413, "{r}");
+    // Password endpoint needs a session at all.
+    let r = post_json(&e, "/admin/auth/password", &[("Origin", &o)], "{}").await;
+    assert_eq!(status(&r), 401);
+    e.shutdown.cancel();
+
+    // Disabled by config: the routes do not exist.
+    let e = env(|c| {
+        c.admin.local_login = false;
+        c.admin.super_admin_password_hash_file = None;
+    })
+    .await;
+    let r = post_json(&e, "/admin/auth/local", &[("Origin", &o)], &body).await;
+    assert_eq!(status(&r), 404);
+    e.shutdown.cancel();
+}
+
+#[tokio::test]
+async fn local_hash_file_must_be_argon2id_and_private() {
+    for (content, mode, needle) in [
+        ("not-a-hash\n", 0o600, "PHC"),
+        (
+            "$argon2i$v=19$m=65536,t=2,p=1$c29tZXNhbHQ$RdescudvJCsgt3ub+b+dWRWJTmaaJObG\n",
+            0o600,
+            "argon2id",
+        ),
+        ("x\n", 0o644, "too open"),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = base_config(dir.path(), "http://127.0.0.1:1");
+        let p = dir.path().join("super.hash");
+        std::fs::write(&p, content).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(mode)).unwrap();
+        }
+        cfg.admin.super_admin_password_hash_file = Some(p);
+        let r = bridgex_server::start(cfg, token_auth(), CancellationToken::new()).await;
+        let msg = r.err().map(|e| e.to_string()).unwrap_or_default();
+        assert!(msg.contains(needle), "{content:?}: {msg}");
+    }
+}
+
+// ------------------------------------------------------------------ A4b: Google OIDC
+
+struct GFlow {
+    state: String,
+    nonce: String,
+    challenge: String,
+    verifier: String,
+    cookie: String,
+}
+
+async fn g_start(e: &Env) -> GFlow {
+    let r = send(e, "GET", "/admin/auth/google/start", &[]).await;
+    assert_eq!(status(&r), 302, "{r}");
+    let loc = hdr(&r, "location").unwrap();
+    assert!(
+        loc.starts_with(&format!("{}/o/oauth2/v2/auth?", e.mock.base)),
+        "{loc}"
+    );
+    let q = form(loc.split_once('?').unwrap().1);
+    let oauth = set_cookie(&r, OAUTH).unwrap();
+    assert!(oauth.ends_with("; Secure; HttpOnly; SameSite=Lax; Path=/; Max-Age=600"));
+    let val = cookie_value(&oauth);
+    let parts: Vec<&str> = val.split('.').collect();
+    assert_eq!(parts.len(), 3, "state.verifier.nonce");
+    assert_eq!(q["state"], parts[0]);
+    assert_eq!(q["nonce"], parts[2]);
+    assert_eq!(q["response_type"], "code");
+    assert_eq!(q["scope"], "openid email");
+    assert_eq!(q["client_id"], GOOGLE_ID);
+    assert_eq!(q["code_challenge_method"], "S256");
+    assert_eq!(
+        q["redirect_uri"],
+        format!("https://{DOMAIN}/admin/auth/google/callback")
+    );
+    assert_eq!(b64(&sha(parts[1].as_bytes())), q["code_challenge"]);
+    GFlow {
+        state: q["state"].clone(),
+        nonce: q["nonce"].clone(),
+        challenge: q["code_challenge"].clone(),
+        verifier: parts[1].to_owned(),
+        cookie: format!("{OAUTH}={val}"),
+    }
+}
+
+fn good_claims(nonce: &str) -> serde_json::Value {
+    let now = unix_secs();
+    serde_json::json!({
+        "iss": "MOCK", "aud": GOOGLE_ID, "sub": "g-sub-1", "email": GOOGLE_EMAIL,
+        "email_verified": true, "nonce": nonce, "iat": now - 5, "exp": now + 3600,
+    })
+}
+
+async fn g_callback(e: &Env, code: &str, f: &GFlow) -> String {
+    send(
+        e,
+        "GET",
+        &format!("/admin/auth/google/callback?code={code}&state={}", f.state),
+        &[("Cookie", &f.cookie)],
+    )
+    .await
+}
+
+/// Runs a full flow where the mock returns `token`; `claims` builder gets the real nonce.
+async fn g_flow_with(e: &Env, code: &str, token: impl FnOnce(&GFlow) -> String) -> (GFlow, String) {
+    let f = g_start(e).await;
+    let t = token(&f);
+    e.mock.google_grant(code, &f.challenge, &t);
+    let r = g_callback(e, code, &f).await;
+    (f, r)
+}
+
+fn signed(e: &Env, mutate: impl FnOnce(&mut serde_json::Value)) -> impl FnOnce(&GFlow) -> String {
+    let base = e.mock.base.clone();
+    move |f: &GFlow| {
+        let mut c = good_claims(&f.nonce);
+        c["iss"] = base.into();
+        mutate(&mut c);
+        jwt(KEY1, "k1", &c)
+    }
+}
+
+#[tokio::test]
+async fn google_login_happy_path() {
+    let e = env(roomy_limits).await;
+    let (f, r) = g_flow_with(
+        &e,
+        "gc1",
+        signed(&e, |c| c["email"] = "GAdmin@Example.COM".into()),
+    )
+    .await;
+    assert_eq!(status(&r), 303, "{r}");
+    assert_eq!(hdr(&r, "location").as_deref(), Some("/admin/"));
+    let sid = sid_of(&r);
+    assert_eq!(
+        set_cookie(&r, OAUTH).unwrap(),
+        format!("{OAUTH}=; Secure; HttpOnly; SameSite=Lax; Path=/; Max-Age=0")
+    );
+    let forms = e.mock.gforms.lock().unwrap().clone();
+    assert_eq!(forms.len(), 1);
+    assert_eq!(forms[0]["code_verifier"], f.verifier);
+    assert_eq!(forms[0]["grant_type"], "authorization_code");
+    assert_eq!(
+        forms[0]["redirect_uri"],
+        format!("https://{DOMAIN}/admin/auth/google/callback")
+    );
+    let s = body_json(&get_session(&e, &sid).await);
+    assert_eq!(s["identity"], "google:g-sub-1");
+    assert_eq!(s["role"], "admin");
+    assert_eq!(s["must_change"], false);
+    let rows = audit_rows(&e).await;
+    assert_eq!(actions(&rows, "login")[0].0, "admin:google:g-sub-1");
+    e.shutdown.cancel();
+}
+
+#[tokio::test]
+async fn google_rejects_every_invalid_id_token() {
+    let e = env(roomy_limits).await;
+    let now = unix_secs();
+    type M = Box<dyn FnOnce(&mut serde_json::Value)>;
+    let cases: Vec<(&str, M)> = vec![
+        ("wrong aud", Box::new(|c| c["aud"] = "someone-else".into())),
+        (
+            "aud array without us",
+            Box::new(|c| c["aud"] = serde_json::json!(["a", "b"])),
+        ),
+        (
+            "wrong iss",
+            Box::new(|c| c["iss"] = "https://evil.example".into()),
+        ),
+        (
+            "wrong nonce",
+            Box::new(|c| c["nonce"] = "not-the-nonce".into()),
+        ),
+        (
+            "no nonce",
+            Box::new(|c| {
+                c.as_object_mut().unwrap().remove("nonce");
+            }),
+        ),
+        (
+            "expired",
+            Box::new(move |c| {
+                c["exp"] = (now - 3600).into();
+                c["iat"] = (now - 7200).into();
+            }),
+        ),
+        (
+            "iat in the future",
+            Box::new(move |c| c["iat"] = (now + 3600).into()),
+        ),
+        (
+            "email unverified",
+            Box::new(|c| c["email_verified"] = false.into()),
+        ),
+        (
+            "email_verified missing",
+            Box::new(|c| {
+                c.as_object_mut().unwrap().remove("email_verified");
+            }),
+        ),
+        (
+            "email not allowed",
+            Box::new(|c| c["email"] = "intruder@example.com".into()),
+        ),
+        (
+            "no email",
+            Box::new(|c| {
+                c.as_object_mut().unwrap().remove("email");
+            }),
+        ),
+        ("no sub", Box::new(|c| c["sub"] = "".into())),
+    ];
+    for (i, (name, m)) in cases.into_iter().enumerate() {
+        let (_, r) = g_flow_with(&e, &format!("gc-{i}"), signed(&e, m)).await;
+        assert_eq!(status(&r), 403, "{name}: {r}");
+        assert!(set_cookie(&r, SESSION).is_none(), "{name}");
+    }
+    // Signed by a key the JWKS does not publish (same kid), unknown kid, alg none, HS256 with
+    // the public modulus as secret, truncated token, garbage.
+    let base = e.mock.base.clone();
+    let wrong_key = move |f: &GFlow| {
+        let mut c = good_claims(&f.nonce);
+        c["iss"] = base.clone().into();
+        jwt(KEY2, "k1", &c)
+    };
+    let (_, r) = g_flow_with(&e, "gc-sig", wrong_key).await;
+    assert_eq!(status(&r), 403, "bad signature: {r}");
+    let base = e.mock.base.clone();
+    let unknown_kid = move |f: &GFlow| {
+        let mut c = good_claims(&f.nonce);
+        c["iss"] = base.clone().into();
+        jwt(KEY1, "k-unknown", &c)
+    };
+    let (_, r) = g_flow_with(&e, "gc-kid", unknown_kid).await;
+    assert_eq!(status(&r), 403, "unknown kid: {r}");
+    let base = e.mock.base.clone();
+    let alg_none = move |f: &GFlow| {
+        let mut c = good_claims(&f.nonce);
+        c["iss"] = base.clone().into();
+        let h = b64(br#"{"alg":"none","kid":"k1"}"#);
+        format!("{h}.{}.", b64(c.to_string().as_bytes()))
+    };
+    let (_, r) = g_flow_with(&e, "gc-none", alg_none).await;
+    assert_eq!(status(&r), 403, "alg none: {r}");
+    let base = e.mock.base.clone();
+    let hs256 = move |f: &GFlow| {
+        let mut c = good_claims(&f.nonce);
+        c["iss"] = base.clone().into();
+        let h = b64(br#"{"alg":"HS256","kid":"k1"}"#);
+        format!("{h}.{}.{}", b64(c.to_string().as_bytes()), b64(&[1u8; 32]))
+    };
+    let (_, r) = g_flow_with(&e, "gc-hs", hs256).await;
+    assert_eq!(status(&r), 403, "alg confusion: {r}");
+    for (i, junk) in ["garbage", "a.b", "a.b.c.d", ""].into_iter().enumerate() {
+        let (_, r) = g_flow_with(&e, &format!("gc-j{i}"), |_| junk.to_owned()).await;
+        assert!(matches!(status(&r), 403 | 400), "{junk}: {r}");
+        assert!(set_cookie(&r, SESSION).is_none());
+    }
+    let rows = audit_rows(&e).await;
+    assert!(actions(&rows, "login_denied").len() >= 12);
+    assert_eq!(count_sessions(&e).await, 0);
+    e.shutdown.cancel();
+}
+
+#[tokio::test]
+async fn google_state_nonce_pkce_and_code_replay() {
+    let e = env(roomy_limits).await;
+    let tok = |f: &GFlow| signed(&e, |_| {})(f);
+    let f = g_start(&e).await;
+    e.mock.google_grant("gc-a", &f.challenge, &tok(&f));
+    // Wrong state, no cookie, no state, tampered verifier, tampered nonce: 400, no exchange.
+    let bad = send(
+        &e,
+        "GET",
+        "/admin/auth/google/callback?code=gc-a&state=WRONG",
+        &[("Cookie", &f.cookie)],
+    )
+    .await;
+    assert_eq!(status(&bad), 400);
+    let no_cookie = send(
+        &e,
+        "GET",
+        &format!("/admin/auth/google/callback?code=gc-a&state={}", f.state),
+        &[],
+    )
+    .await;
+    assert_eq!(status(&no_cookie), 400);
+    let no_state = send(
+        &e,
+        "GET",
+        "/admin/auth/google/callback?code=gc-a",
+        &[("Cookie", &f.cookie)],
+    )
+    .await;
+    assert_eq!(status(&no_state), 400);
+    let tampered_nonce = format!("{OAUTH}={}.{}.forged-nonce", f.state, f.verifier);
+    let r = send(
+        &e,
+        "GET",
+        &format!("/admin/auth/google/callback?code=gc-a&state={}", f.state),
+        &[("Cookie", &tampered_nonce)],
+    )
+    .await;
+    assert_eq!(status(&r), 400, "nonce is bound server side: {r}");
+    let tampered_ver = format!("{OAUTH}={}.forged-verifier.{}", f.state, f.nonce);
+    let r = send(
+        &e,
+        "GET",
+        &format!("/admin/auth/google/callback?code=gc-a&state={}", f.state),
+        &[("Cookie", &tampered_ver)],
+    )
+    .await;
+    assert_eq!(status(&r), 400, "verifier is bound server side: {r}");
+    assert_eq!(e.mock.token_calls.load(Ordering::SeqCst), 0);
+
+    // None of that burned the pending state; the genuine callback works once.
+    let r = g_callback(&e, "gc-a", &f).await;
+    assert_eq!(status(&r), 303, "{r}");
+    // Same state again (cookie replay) and the same code in a fresh flow both fail.
+    let r = g_callback(&e, "gc-a", &f).await;
+    assert_eq!(status(&r), 400, "replayed callback");
+    let f2 = g_start(&e).await;
+    let r = g_callback(&e, "gc-a", &f2).await;
+    assert_eq!(
+        status(&r),
+        403,
+        "replayed code is refused by the provider: {r}"
+    );
+
+    // PKCE: the provider holds a challenge for a different verifier.
+    let f3 = g_start(&e).await;
+    e.mock
+        .google_grant("gc-b", &b64(&sha(b"another-verifier")), &tok(&f3));
+    let r = g_callback(&e, "gc-b", &f3).await;
+    assert_eq!(status(&r), 403, "PKCE mismatch: {r}");
+    assert!(set_cookie(&r, SESSION).is_none());
+    e.shutdown.cancel();
+}
+
+#[tokio::test]
+async fn google_identity_is_keyed_by_sub_not_email() {
+    let e = env(roomy_limits).await;
+    let (_, r) = g_flow_with(&e, "gc-r", signed(&e, |_| {})).await;
+    let sid = sid_of(&r);
+    assert_eq!(status(&get_session(&e, &sid).await), 200);
+    // Different subject, same email: separate identity (email is never a key).
+    let (_, r) = g_flow_with(&e, "gc-r2", signed(&e, |c| c["sub"] = "g-sub-2".into())).await;
+    let sid2 = sid_of(&r);
+    assert_eq!(
+        body_json(&get_session(&e, &sid2).await)["identity"],
+        "google:g-sub-2"
+    );
+    e.shutdown.cancel();
 }

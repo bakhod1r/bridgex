@@ -1,5 +1,6 @@
-//! Web sign-in providers for the console (ADMIN_PLAN section 7). GitHub today; Google OIDC and
-//! local login slot in behind the same trait (A4b).
+//! Web sign-in providers for the console (ADMIN_PLAN section 7): GitHub here, Google OIDC in
+//! [`super::oidc`], both behind the same trait. Local login is not a redirect flow and lives in
+//! [`super::local`].
 
 use std::fmt;
 use std::future::Future;
@@ -11,8 +12,8 @@ use reqwest::{header, redirect, Client};
 use serde::Deserialize;
 
 /// Cap on any provider response body.
-const MAX_BODY: usize = 64 * 1024;
-const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+pub(super) const MAX_BODY: usize = 64 * 1024;
+pub(super) const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Who the provider says signed in. `provider:subject` is the identity key everywhere;
 /// `display` (the login) is only used for the allow-list and the UI.
@@ -44,11 +45,21 @@ pub type ExchangeFuture<'a> =
 /// A sign-in method reachable at `/admin/auth/<name>/{start,callback}`.
 pub trait WebLoginProvider: Send + Sync {
     fn name(&self) -> &'static str;
-    /// Where to send the browser; `state` and the S256 `challenge` come from the caller.
-    fn authorize_url(&self, state: &str, challenge: &str) -> String;
+    /// Whether the flow carries an OIDC `nonce` (kept in the oauth cookie as a third field).
+    fn uses_nonce(&self) -> bool {
+        false
+    }
+    /// Where to send the browser; `state`, the S256 `challenge` and (OIDC) `nonce` come from
+    /// the caller.
+    fn authorize_url(&self, state: &str, challenge: &str, nonce: &str) -> String;
     /// Trades `code` (plus the PKCE `verifier`) for the signed-in identity. Any access token is
-    /// used once inside this call and dropped.
-    fn exchange<'a>(&'a self, code: &'a str, verifier: &'a str) -> ExchangeFuture<'a>;
+    /// used once inside this call and dropped. `nonce` is `""` unless [`Self::uses_nonce`].
+    fn exchange<'a>(
+        &'a self,
+        code: &'a str,
+        verifier: &'a str,
+        nonce: &'a str,
+    ) -> ExchangeFuture<'a>;
 }
 
 /// A secret read from disk. Never printed.
@@ -143,7 +154,7 @@ struct UserReply {
     login: String,
 }
 
-async fn body(mut resp: reqwest::Response) -> Result<Vec<u8>, LoginError> {
+pub(super) async fn body(mut resp: reqwest::Response) -> Result<Vec<u8>, LoginError> {
     let mut buf = Vec::new();
     while let Some(chunk) = resp
         .chunk()
@@ -176,7 +187,7 @@ impl WebLoginProvider for GithubWeb {
         "github"
     }
 
-    fn authorize_url(&self, state: &str, challenge: &str) -> String {
+    fn authorize_url(&self, state: &str, challenge: &str, _nonce: &str) -> String {
         format!(
             "{}/login/oauth/authorize?client_id={}&redirect_uri={}&scope=read%3Auser&state={}\
              &code_challenge={}&code_challenge_method=S256&allow_signup=false",
@@ -188,7 +199,12 @@ impl WebLoginProvider for GithubWeb {
         )
     }
 
-    fn exchange<'a>(&'a self, code: &'a str, verifier: &'a str) -> ExchangeFuture<'a> {
+    fn exchange<'a>(
+        &'a self,
+        code: &'a str,
+        verifier: &'a str,
+        _nonce: &'a str,
+    ) -> ExchangeFuture<'a> {
         Box::pin(async move {
             let form = format!(
                 "client_id={}&client_secret={}&code={}&code_verifier={}&redirect_uri={}",
@@ -267,7 +283,7 @@ mod tests {
             redirect_uri: "https://c.example/admin/auth/github/callback".into(),
         })
         .unwrap();
-        let u = g.authorize_url("ST", "CH");
+        let u = g.authorize_url("ST", "CH", "");
         assert!(u.starts_with("https://github.com/login/oauth/authorize?client_id=cid&"));
         for part in [
             "redirect_uri=https%3A%2F%2Fc.example%2Fadmin%2Fauth%2Fgithub%2Fcallback",

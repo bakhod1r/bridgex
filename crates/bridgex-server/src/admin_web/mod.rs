@@ -27,6 +27,8 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::time::timeout;
 
 pub(crate) mod auth;
+pub(crate) mod local;
+pub mod oidc;
 pub mod perm;
 pub mod provider;
 
@@ -37,6 +39,7 @@ use crate::tls::PublicStream;
 use crate::Shared;
 
 const HEADER_TIMEOUT: Duration = Duration::from_secs(5);
+const BODY_TIMEOUT: Duration = Duration::from_secs(5);
 const GRACEFUL_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_HEADERS: usize = 64;
 const MAX_BUF: usize = 64 * 1024;
@@ -112,7 +115,7 @@ pub(crate) async fn serve(
     let sh2 = Arc::clone(&sh);
     let svc = service_fn(move |req: Request<hyper::body::Incoming>| {
         let sh3 = Arc::clone(&sh2);
-        async move { Ok::<_, Infallible>(dispatch(&sh3, peer.ip(), tls, &req).await) }
+        async move { Ok::<_, Infallible>(dispatch(&sh3, peer.ip(), tls, req).await) }
     });
     let conn = http1::Builder::new()
         .timer(TokioTimer::new())
@@ -137,12 +140,13 @@ pub(crate) async fn serve(
 
 /// Authenticated console paths go to [`auth::AdminAuth`]; everything else is the static
 /// skeleton in [`route`].
-async fn dispatch<B>(
-    sh: &Shared,
-    peer: IpAddr,
-    tls: bool,
-    req: &Request<B>,
-) -> Response<Full<Bytes>> {
+async fn dispatch<B>(sh: &Shared, peer: IpAddr, tls: bool, req: Request<B>) -> Response<Full<Bytes>>
+where
+    B: hyper::body::Body + Unpin,
+    B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
+{
+    let (parts, body) = req.into_parts();
+    let req = Request::from_parts(parts, ());
     if let Some(a) = &sh.admin_auth {
         let cfg = &sh.cfg;
         let path = req.uri().path();
@@ -157,12 +161,43 @@ async fn dispatch<B>(
         if dynamic && on_console {
             let v = assess(req.headers(), peer, tls, &cfg.trusted_proxies);
             if allowed(&v, cfg.admin.dev_insecure_http) {
-                let resp = a.handle(&v, req).await;
+                let bytes = if req.method() == Method::POST {
+                    match read_body(body).await {
+                        Ok(b) => b,
+                        Err(status) => {
+                            let r = reply(
+                                status,
+                                "application/json",
+                                r#"{"error":{"code":"bad_request","message":"unreadable or oversized body"}}"#
+                                    .to_owned(),
+                            );
+                            return harden(r, v.https);
+                        }
+                    }
+                } else {
+                    Bytes::new()
+                };
+                let resp = a.handle(&v, &req, bytes).await;
                 return harden(resp, v.https);
             }
         }
     }
-    route(&sh.cfg, peer, tls, req)
+    route(&sh.cfg, peer, tls, &req)
+}
+
+/// Collects a request body of at most [`auth::MAX_AUTH_BODY`] bytes within the body timeout.
+async fn read_body<B>(body: B) -> Result<Bytes, StatusCode>
+where
+    B: hyper::body::Body + Unpin,
+    B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
+{
+    use http_body_util::{BodyExt, Limited};
+    let limited = Limited::new(body, auth::MAX_AUTH_BODY);
+    match timeout(BODY_TIMEOUT, limited.collect()).await {
+        Ok(Ok(c)) => Ok(c.to_bytes()),
+        Ok(Err(_)) => Err(StatusCode::PAYLOAD_TOO_LARGE),
+        Err(_) => Err(StatusCode::REQUEST_TIMEOUT),
+    }
 }
 
 /// What the request looked like once proxy headers were weighed.

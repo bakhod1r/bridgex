@@ -36,6 +36,8 @@ tracing.workspace = true
 tracing-subscriber.workspace = true
 rust-embed.workspace = true
 rusqlite = { version = "0.43", features = ["bundled"] }
+argon2 = { version = "0.5.3", features = ["std"] }
+ring = "0.17"
 
 [dev-dependencies]
 rcgen.workspace = true

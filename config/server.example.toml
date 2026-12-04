@@ -28,7 +28,9 @@ conns_per_tunnel = 64
 pending_timeout_secs = 10
 idle_timeout_secs = 600          # close spliced connections silent this long
 control_conns_per_min = 10       # per client IP; 0 disables
-conns_per_ip_per_tunnel = 16     # public conns per visitor IP (IPv6 /64) per tunnel; 0 disables
+conns_per_ip_per_tunnel = 16     # public conns per visitor IP (IPv6 /64) per tunnel; 0 disables.
+#                                # Behind nginx every visitor is one IP: raise it (e.g. 128) for dev servers
+#                                # (Vite) that load ~100 modules at once, or they get 429.
 name_hold_secs = 600             # keep a released subdomain for its owner; 0 disables, max 86400
 max_public_conns = 16384         # global public connection cap; 0 disables
 unpaired_data_conns_per_ip = 8   # idle private-port sockets per foreign IP; 0 disables
@@ -65,8 +67,8 @@ shutdown_grace_secs = 30
 # google_client_id = "..."
 # google_client_secret_file = "/opt/bridgex/google_oauth_secret"
 # admin_emails = ["alice@example.com"]
-# local_login = true              # temporary super-admin password, changed at first sign-in
-# super_admin_password_hash_file = "/opt/bridgex/super_admin.phc"
+# local_login = true              # sign in as "super"; the temporary password must be changed first
+# super_admin_password_hash_file = "/opt/bridgex/super_admin.phc"   # argon2id PHC, mode 0600
 # local_users = false             # super admin may create more users; needs local_login
 # [registration]
 # mode = "allow_list"             # "approval" needs [state] and [github]

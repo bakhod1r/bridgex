@@ -443,7 +443,7 @@ impl RunningServer {
             .await
             .map_err(|e| e.to_string())?
             .map_err(|e| e.to_string())?;
-        a.set_admin_users(&cfg.admin.admin_users);
+        a.set_admin_users(&cfg.admin.admin_users, &cfg.admin.admin_emails);
         Ok(())
     }
 

@@ -78,9 +78,27 @@ enum Command {
     },
 }
 
-async fn wait_for_signal() {
-    if let Err(e) = tokio::signal::ctrl_c().await {
-        tracing::error!(error = %e, "signal handler failed");
+/// Install the SIGINT handler now, so a signal sent right after startup is never lost.
+#[cfg(unix)]
+fn signal_waiter() -> impl std::future::Future<Output = ()> {
+    use tokio::signal::unix::{signal, SignalKind};
+    let sig = signal(SignalKind::interrupt());
+    async move {
+        match sig {
+            Ok(mut s) => {
+                s.recv().await;
+            }
+            Err(e) => tracing::error!(error = %e, "signal handler failed"),
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn signal_waiter() -> impl std::future::Future<Output = ()> {
+    async {
+        if let Err(e) = tokio::signal::ctrl_c().await {
+            tracing::error!(error = %e, "signal handler failed");
+        }
     }
 }
 
@@ -148,8 +166,9 @@ async fn main() -> anyhow::Result<()> {
     let command = Cli::parse().command;
     let stop = CancellationToken::new();
     let trigger = stop.clone();
+    let waiter = signal_waiter();
     tokio::spawn(async move {
-        wait_for_signal().await;
+        waiter.await;
         trigger.cancel();
     });
     run(command, stop).await
