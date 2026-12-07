@@ -617,6 +617,34 @@ async fn handle(
         head_reject(&sh, &head, client_ip, Some(&tunnel), "blocked", 403);
         return reject(sock, &response(403, "Forbidden", "<h1>403</h1>", "")).await;
     }
+    if let Some(secs) = tunnel.pause_retry_secs() {
+        sh.metrics
+            .public_conn(Protocol::Http, PublicResult::Rejected);
+        head_reject(&sh, &head, client_ip, Some(&tunnel), "paused", 503);
+        let r = response(
+            503,
+            "Service Unavailable",
+            "<h1>503</h1><p>tunnel paused</p>",
+            &format!("Retry-After: {secs}\r\n"),
+        );
+        return reject(sock, &r).await;
+    }
+    if let Some(secs) = sh
+        .access
+        .as_ref()
+        .and_then(|a| a.over_budget(tunnel.user.as_str()))
+    {
+        let r = response(
+            429,
+            "Too Many Requests",
+            "<h1>429</h1><p>daily byte quota exceeded</p>",
+            &format!("Retry-After: {secs}\r\n"),
+        );
+        sh.metrics
+            .public_conn(Protocol::Http, PublicResult::Limited);
+        head_reject(&sh, &head, client_ip, Some(&tunnel), "limited", 429);
+        return reject(sock, &r).await;
+    }
     if let Some(Err(secs)) = tunnel.request_limit.as_ref().map(|b| b.check()) {
         let r = response(
             429,

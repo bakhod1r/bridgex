@@ -16,7 +16,8 @@ use std::time::Duration;
 use bytes::Bytes;
 use http_body_util::Full;
 use hyper::header::{
-    HeaderMap, HeaderName, HeaderValue, CACHE_CONTROL, CONTENT_TYPE, HOST, LOCATION,
+    HeaderMap, HeaderName, HeaderValue, CACHE_CONTROL, CONTENT_TYPE, ETAG, HOST, IF_NONE_MATCH,
+    LOCATION,
 };
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
@@ -26,11 +27,13 @@ use rust_embed::RustEmbed;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::time::timeout;
 
+pub(crate) mod api;
 pub(crate) mod auth;
 pub(crate) mod local;
 pub mod oidc;
 pub mod perm;
 pub mod provider;
+pub(crate) mod sse;
 
 use crate::cidr::Cidr;
 use crate::config::Config;
@@ -44,10 +47,29 @@ const GRACEFUL_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_HEADERS: usize = 64;
 const MAX_BUF: usize = 64 * 1024;
 
-/// Content-Security-Policy for every console response (ADMIN_PLAN section 7).
-pub const CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self'; \
-img-src 'self' data:; font-src 'self'; connect-src 'self'; manifest-src 'self'; \
-base-uri 'none'; form-action 'self' https://github.com; frame-ancestors 'none'";
+/// Content-Security-Policy for every console response (ADMIN_PLAN section 7): `form-action` is
+/// `'self'` plus only the OAuth origins of the sign-in methods that are configured (a https origin,
+/// or loopback http for tests).
+pub fn csp(admin: &crate::config::AdminConfig) -> String {
+    let m = admin.sign_in_methods();
+    let mut form = String::from("'self'");
+    for (on, base) in [
+        (m.github, &admin.github_oauth_base),
+        (m.google, &admin.google_oauth_base),
+    ] {
+        if let Some(o) = on.then(|| crate::config::origin_of(base)).flatten() {
+            if !form.split(' ').any(|x| x == o) {
+                form.push(' ');
+                form.push_str(&o);
+            }
+        }
+    }
+    format!(
+        "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; \
+         font-src 'self'; connect-src 'self'; manifest-src 'self'; base-uri 'none'; \
+         form-action {form}; frame-ancestors 'none'"
+    )
+}
 
 const PERMISSIONS_POLICY: &str = "camera=(), microphone=(), geolocation=(), interest-cohort=()";
 const HSTS: &str = "max-age=31536000";
@@ -140,7 +162,12 @@ pub(crate) async fn serve(
 
 /// Authenticated console paths go to [`auth::AdminAuth`]; everything else is the static
 /// skeleton in [`route`].
-async fn dispatch<B>(sh: &Shared, peer: IpAddr, tls: bool, req: Request<B>) -> Response<Full<Bytes>>
+async fn dispatch<B>(
+    sh: &Arc<Shared>,
+    peer: IpAddr,
+    tls: bool,
+    req: Request<B>,
+) -> Response<sse::Body>
 where
     B: hyper::body::Body + Unpin,
     B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
@@ -161,7 +188,13 @@ where
         if dynamic && on_console {
             let v = assess(req.headers(), peer, tls, &cfg.trusted_proxies);
             if allowed(&v, cfg.admin.dev_insecure_http) {
-                let bytes = if req.method() == Method::POST {
+                if *req.method() == Method::GET && path == "/admin/api/stream" {
+                    return harden_any(a.stream(sh, &v, &req).await, v.https, &cfg.admin);
+                }
+                let bytes = if matches!(
+                    *req.method(),
+                    Method::POST | Method::PATCH | Method::PUT | Method::DELETE
+                ) {
                     match read_body(body).await {
                         Ok(b) => b,
                         Err(status) => {
@@ -171,18 +204,18 @@ where
                                 r#"{"error":{"code":"bad_request","message":"unreadable or oversized body"}}"#
                                     .to_owned(),
                             );
-                            return harden(r, v.https);
+                            return sse::full(harden(r, v.https, &cfg.admin));
                         }
                     }
                 } else {
                     Bytes::new()
                 };
-                let resp = a.handle(&v, &req, bytes).await;
-                return harden(resp, v.https);
+                let resp = a.handle(sh, &v, &req, bytes).await;
+                return sse::full(harden(resp, v.https, &cfg.admin));
             }
         }
     }
-    route(&sh.cfg, peer, tls, &req)
+    sse::full(route(&sh.cfg, peer, tls, &req))
 }
 
 /// Collects a request body of at most [`auth::MAX_AUTH_BODY`] bytes within the body timeout.
@@ -201,7 +234,7 @@ where
 }
 
 /// What the request looked like once proxy headers were weighed.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Visitor {
     pub(crate) ip: IpAddr,
     pub(crate) https: bool,
@@ -263,11 +296,33 @@ pub(crate) fn text(status: StatusCode, body: &'static str) -> Response<Full<Byte
     reply(status, "text/plain; charset=utf-8", body)
 }
 
+/// [`harden`] for any body type.
+fn harden_any<T>(r: Response<T>, https: bool, admin: &crate::config::AdminConfig) -> Response<T> {
+    let (parts, body) = r.into_parts();
+    let hardened = harden(
+        Response::from_parts(parts, Full::new(Bytes::new())),
+        https,
+        admin,
+    );
+    let (parts, _) = hardened.into_parts();
+    Response::from_parts(parts, body)
+}
+
 /// Add the section 7 security headers; HSTS only over HTTPS.
-fn harden(mut r: Response<Full<Bytes>>, https: bool) -> Response<Full<Bytes>> {
+fn harden(
+    mut r: Response<Full<Bytes>>,
+    https: bool,
+    admin: &crate::config::AdminConfig,
+) -> Response<Full<Bytes>> {
     let h = r.headers_mut();
-    let fixed: [(&'static str, &'static str); 5] = [
-        ("content-security-policy", CSP),
+    // Only visible ASCII from validated origins; the fallback is the strictest policy.
+    let policy = HeaderValue::from_str(&csp(&crate::config::AdminConfig::default()))
+        .expect("static CSP is valid");
+    h.insert(
+        HeaderName::from_static("content-security-policy"),
+        HeaderValue::from_str(&csp(admin)).unwrap_or(policy),
+    );
+    let fixed: [(&'static str, &'static str); 4] = [
         ("x-content-type-options", "nosniff"),
         ("referrer-policy", "no-referrer"),
         ("permissions-policy", PERMISSIONS_POLICY),
@@ -309,14 +364,52 @@ fn content_type(path: &str) -> &'static str {
     }
 }
 
-fn asset(path: &str, html: bool) -> Option<Response<Full<Bytes>>> {
-    let file = Assets::get(path)?;
-    let mut r = reply(StatusCode::OK, content_type(path), file.data.into_owned());
-    if !html {
-        // Names are not content-hashed yet, so the browser must revalidate.
-        r.headers_mut()
-            .insert(CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+/// Hex of the embedded file's SHA-256, as a quoted strong `ETag`.
+fn etag_of(hash: [u8; 32]) -> String {
+    use std::fmt::Write;
+    let mut s = String::with_capacity(66);
+    s.push('"');
+    for b in hash {
+        let _ = write!(s, "{b:02x}");
     }
+    s.push('"');
+    s
+}
+
+/// Whether `If-None-Match` names `etag` (or `*`).
+fn not_modified(headers: &HeaderMap, etag: &str) -> bool {
+    headers
+        .get(IF_NONE_MATCH)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| {
+            v.split(',').any(|t| {
+                let t = t.trim();
+                t == "*" || t.trim_start_matches("W/") == etag
+            })
+        })
+}
+
+/// An embedded file. The shell is `no-store`; every other asset keeps a stable name (not
+/// content-hashed), so it carries an `ETag` and `no-cache`: the browser revalidates and gets 304.
+fn asset(path: &str, html: bool, headers: &HeaderMap) -> Option<Response<Full<Bytes>>> {
+    let file = Assets::get(path)?;
+    if html {
+        return Some(reply(
+            StatusCode::OK,
+            content_type(path),
+            file.data.into_owned(),
+        ));
+    }
+    let etag = etag_of(file.metadata.sha256_hash());
+    let tag = HeaderValue::from_str(&etag).ok()?;
+    let mut r = if not_modified(headers, &etag) {
+        reply(StatusCode::NOT_MODIFIED, content_type(path), Bytes::new())
+    } else {
+        reply(StatusCode::OK, content_type(path), file.data.into_owned())
+    };
+    r.headers_mut()
+        .insert(CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+    r.headers_mut().insert(ETAG, tag);
     Some(r)
 }
 
@@ -332,7 +425,7 @@ pub(crate) fn api_unauthorized() -> Response<Full<Bytes>> {
 fn route<B>(cfg: &Config, peer: IpAddr, tls: bool, req: &Request<B>) -> Response<Full<Bytes>> {
     let v = assess(req.headers(), peer, tls, &cfg.trusted_proxies);
     let resp = route_inner(cfg, &v, req);
-    harden(resp, v.https)
+    harden(resp, v.https, &cfg.admin)
 }
 
 fn route_inner<B>(cfg: &Config, v: &Visitor, req: &Request<B>) -> Response<Full<Bytes>> {
@@ -361,16 +454,26 @@ fn route_inner<B>(cfg: &Config, v: &Visitor, req: &Request<B>) -> Response<Full<
     if req.method() != Method::GET && req.method() != Method::HEAD {
         return text(StatusCode::METHOD_NOT_ALLOWED, "method not allowed\n");
     }
+    let shell = || {
+        asset("index.html", true, req.headers())
+            .unwrap_or_else(|| text(StatusCode::NOT_FOUND, "not found\n"))
+    };
     match path {
         "/admin" => redirect("/admin/"),
-        "/admin/" => {
-            asset("index.html", true).unwrap_or_else(|| text(StatusCode::NOT_FOUND, "not found\n"))
+        "/admin/" => shell(),
+        p => {
+            if let Some(rest) = p.strip_prefix("/admin/assets/") {
+                return Some(rest)
+                    .filter(|r| !r.is_empty() && !r.contains("..") && !r.contains('\\'))
+                    .and_then(|f| asset(f, false, req.headers()))
+                    .unwrap_or_else(|| text(StatusCode::NOT_FOUND, "not found\n"));
+            }
+            // Deep links (`/admin/users/42`) get the shell; the auth endpoints never do.
+            if p.starts_with("/admin/auth/") || p == "/admin/auth" || p.contains("..") {
+                return text(StatusCode::NOT_FOUND, "not found\n");
+            }
+            shell()
         }
-        p => p
-            .strip_prefix("/admin/assets/")
-            .filter(|rest| !rest.is_empty() && !rest.contains(".."))
-            .and_then(|f| asset(f, false))
-            .unwrap_or_else(|| text(StatusCode::NOT_FOUND, "not found\n")),
     }
 }
 
@@ -418,12 +521,28 @@ mod tests {
 
     #[test]
     fn csp_is_the_exact_plan_string() {
+        let mut a = crate::config::AdminConfig::default();
+        let want = |fa: &str| {
+            format!(
+                "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; \
+                 font-src 'self'; connect-src 'self'; manifest-src 'self'; base-uri 'none'; \
+                 form-action {fa}; frame-ancestors 'none'"
+            )
+        };
+        assert_eq!(csp(&a), want("'self'"));
+        a.admin_users = vec!["alice".into()];
+        assert_eq!(csp(&a), want("'self' https://github.com"));
+        a.admin_users.clear();
+        a.admin_emails = vec!["a@b.c".into()];
+        assert_eq!(csp(&a), want("'self' https://accounts.google.com"));
+        a.admin_users = vec!["alice".into()];
         assert_eq!(
-            CSP,
-            "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; \
-             font-src 'self'; connect-src 'self'; manifest-src 'self'; base-uri 'none'; \
-             form-action 'self' https://github.com; frame-ancestors 'none'"
+            csp(&a),
+            want("'self' https://github.com https://accounts.google.com")
         );
+        a.github_oauth_base = "http://127.0.0.1:9999/login".into();
+        a.google_oauth_base = "http://evil.example".into();
+        assert_eq!(csp(&a), want("'self' http://127.0.0.1:9999"));
     }
 
     #[test]
@@ -448,7 +567,12 @@ mod tests {
             status(&c, "127.0.0.1", false, &req("/admin/api/x", &[])),
             403
         );
-        assert_eq!(status(&c, "127.0.0.1", true, &req("/admin/nope", &[])), 404);
+        // Deep links get the shell (client-side routing); unknown auth paths stay 404.
+        assert_eq!(status(&c, "127.0.0.1", true, &req("/admin/nope", &[])), 200);
+        assert_eq!(
+            status(&c, "127.0.0.1", true, &req("/admin/auth/nope", &[])),
+            404
+        );
         assert_eq!(
             status(
                 &c,
@@ -528,7 +652,7 @@ mod tests {
         let c = cfg(false, &[]);
         let r = route(&c, "10.0.0.1".parse().unwrap(), true, &req("/admin/", &[]));
         let h = r.headers();
-        assert_eq!(h["content-security-policy"], CSP);
+        assert_eq!(h["content-security-policy"], csp(&c.admin).as_str());
         assert_eq!(h["x-content-type-options"], "nosniff");
         assert_eq!(h["referrer-policy"], "no-referrer");
         assert_eq!(h["cache-control"], "no-store");

@@ -117,7 +117,7 @@ pub fn cookie(headers: &HeaderMap, name: &str) -> Option<String> {
     found
 }
 
-fn pct_decode(s: &str) -> String {
+pub(super) fn pct_decode(s: &str) -> String {
     let b = s.as_bytes();
     let mut out = Vec::with_capacity(b.len());
     let mut i = 0;
@@ -149,11 +149,11 @@ fn query_get(q: Option<&str>, key: &str) -> Option<String> {
     })
 }
 
-fn json(status: StatusCode, v: &serde_json::Value) -> Response<Full<Bytes>> {
+pub(super) fn json(status: StatusCode, v: &serde_json::Value) -> Response<Full<Bytes>> {
     reply(status, "application/json", v.to_string())
 }
 
-fn api_error(status: StatusCode, code: &str, message: &str) -> Response<Full<Bytes>> {
+pub(super) fn api_error(status: StatusCode, code: &str, message: &str) -> Response<Full<Bytes>> {
     json(
         status,
         &serde_json::json!({ "error": { "code": code, "message": message } }),
@@ -176,20 +176,29 @@ fn clear_oauth() -> String {
 }
 
 /// Why `authenticate` said no.
-enum Denied {
+pub(super) enum Denied {
     Unauthorized(Option<&'static str>),
     Internal,
 }
 
-struct Authed {
+pub(super) struct Authed {
     id_hash: [u8; 32],
-    identity: String,
-    role: Role,
+    pub(super) identity: String,
+    /// Provider-side login of the session's identity (GitHub login, Google email, username).
+    pub(super) display: Option<String>,
+    pub(super) role: Role,
     perms: RolePerms,
     csrf_hash: Vec<u8>,
     csrf_token: String,
     expires_at: i64,
-    must_change: bool,
+    pub(super) must_change: bool,
+}
+
+impl Authed {
+    /// Whether the session's role currently holds `p`.
+    pub(super) fn can(&self, p: perm::Permission) -> bool {
+        self.perms.has(self.role, p)
+    }
 }
 
 /// Expiry (ms) and flow binding of a started OAuth flow.
@@ -197,8 +206,8 @@ type Pending = (i64, [u8; 32]);
 
 /// The console's authentication runtime.
 pub(crate) struct AdminAuth {
-    db: AdminDb,
-    clock: Clock,
+    pub(super) db: AdminDb,
+    pub(super) clock: Clock,
     providers: HashMap<&'static str, Arc<dyn WebLoginProvider>>,
     /// Lowercase GitHub logins allowed to sign in; swapped on `SIGHUP`.
     admin_users: RwLock<Arc<HashSet<String>>>,
@@ -208,7 +217,11 @@ pub(crate) struct AdminAuth {
     /// started and not yet finished; the cookie's verifier and nonce must match the binding.
     pending: Mutex<HashMap<[u8; 32], Pending>>,
     /// Local sign-in; `None` unless `admin.local_login`.
-    local: Option<LocalAuth>,
+    pub(super) local: Option<LocalAuth>,
+    /// `admin.local_users`: admins may create and manage local console users.
+    pub(super) local_users: bool,
+    /// Signs pagination cursors; fresh per process, so a cursor never outlives a restart.
+    pub(super) cursor_key: ring::hmac::Key,
     per_ip: RateLimiter,
     global: RateLimiter,
     idle_ms: i64,
@@ -274,6 +287,12 @@ impl AdminAuth {
             admin_users: RwLock::new(Arc::new(lower_set(&a.admin_users))),
             admin_emails: RwLock::new(Arc::new(lower_set(&a.admin_emails))),
             local,
+            local_users: a.local_users,
+            cursor_key: {
+                let mut k = [0u8; 32];
+                rand::rngs::OsRng.fill_bytes(&mut k);
+                ring::hmac::Key::new(ring::hmac::HMAC_SHA256, &k)
+            },
             pending: Mutex::new(HashMap::new()),
             per_ip: RateLimiter::new(a.login_per_min),
             global: RateLimiter::new(a.login_global_per_min),
@@ -328,7 +347,7 @@ impl AdminAuth {
         )
     }
 
-    fn audit_ip(&self, ip: IpAddr) -> Option<String> {
+    pub(super) fn audit_ip(&self, ip: IpAddr) -> Option<String> {
         truncate_ip(ip, self.ip_mode)
     }
 
@@ -360,6 +379,7 @@ impl AdminAuth {
     /// Entry point for `/admin/auth/*` and `/admin/api/*` (already past the HTTPS gate).
     pub(crate) async fn handle<B>(
         &self,
+        sh: &crate::Shared,
         v: &Visitor,
         req: &Request<B>,
         body: Bytes,
@@ -369,7 +389,7 @@ impl AdminAuth {
             return self.auth_route(v, req, rest, &body).await;
         }
         let rest = path.strip_prefix("/admin/api").unwrap_or("");
-        self.api_route(v, req, rest).await
+        self.api_route(sh, v, req, rest, body).await
     }
 
     // ---------------------------------------------------------------- login flow
@@ -381,6 +401,9 @@ impl AdminAuth {
         rest: &str,
         body: &Bytes,
     ) -> Response<Full<Bytes>> {
+        if rest == "methods" {
+            return self.methods(req);
+        }
         match rest {
             "local" if self.local.is_some() => return self.local_login(v, req, body).await,
             "password" if self.local.is_some() => return self.change_password(v, req, body).await,
@@ -410,6 +433,21 @@ impl AdminAuth {
         } else {
             self.callback(v, req, provider.as_ref()).await
         }
+    }
+
+    /// `GET /admin/auth/methods`: which sign-in methods are on. Unauthenticated, no secrets.
+    fn methods<B>(&self, req: &Request<B>) -> Response<Full<Bytes>> {
+        if req.method() != Method::GET {
+            return text(StatusCode::METHOD_NOT_ALLOWED, "method not allowed\n");
+        }
+        json(
+            StatusCode::OK,
+            &serde_json::json!({
+                "github": self.providers.contains_key("github"),
+                "google": self.providers.contains_key("google"),
+                "local": self.local.is_some(),
+            }),
+        )
     }
 
     fn start(&self, provider: &dyn WebLoginProvider) -> Response<Full<Bytes>> {
@@ -893,7 +931,18 @@ impl AdminAuth {
     // ---------------------------------------------------------------- sessions
 
     async fn authenticate<B>(&self, v: &Visitor, req: &Request<B>) -> Result<Authed, Denied> {
-        let Some(sid) = cookie(req.headers(), SESSION_COOKIE).filter(|c| valid_sid(c)) else {
+        self.authenticate_headers(v, req.headers(), true).await
+    }
+
+    /// Validates the session named by `headers`. `touch` refreshes the idle timer; the live
+    /// stream re-validates with `false` so an open stream alone never keeps a session alive.
+    pub(super) async fn authenticate_headers(
+        &self,
+        v: &Visitor,
+        headers: &HeaderMap,
+        touch: bool,
+    ) -> Result<Authed, Denied> {
+        let Some(sid) = cookie(headers, SESSION_COOKIE).filter(|c| valid_sid(c)) else {
             return Err(Denied::Unauthorized(None));
         };
         let id_hash = sha(sid.as_bytes());
@@ -963,12 +1012,13 @@ impl AdminAuth {
                 return Err(Denied::Unauthorized(None));
             }
         }
-        if now - row.last_seen_at >= TOUCH_EVERY_MS {
+        if touch && now - row.last_seen_at >= TOUCH_EVERY_MS {
             let _ = self.db.run(move |c, _| db::touch(c, &id_hash, now)).await;
         }
         Ok(Authed {
             id_hash,
             identity: row.identity,
+            display: row.display,
             role: row.role.unwrap_or(Role::Viewer),
             perms,
             csrf_hash: row.csrf_sha256,
@@ -1006,11 +1056,25 @@ impl AdminAuth {
 
     async fn api_route<B>(
         &self,
+        sh: &crate::Shared,
         v: &Visitor,
         req: &Request<B>,
         path: &str,
+        body: Bytes,
     ) -> Response<Full<Bytes>> {
-        let a = match self.authenticate(v, req).await {
+        // The sidebar badge poll sends `X-Bridgex-No-Touch: 1` so it never extends the idle
+        // timer. Honored only for the GET pending-approvals read.
+        let no_touch = req.method() == Method::GET
+            && path == "/users"
+            && req
+                .uri()
+                .query()
+                .is_some_and(|q| q.split('&').any(|p| p == "status=pending"))
+            && req
+                .headers()
+                .get("x-bridgex-no-touch")
+                .is_some_and(|x| x.as_bytes() == b"1");
+        let a = match self.authenticate_headers(v, req.headers(), !no_touch).await {
             Ok(a) => a,
             Err(d) => return denied_response(d),
         };
@@ -1042,11 +1106,21 @@ impl AdminAuth {
         match (m.as_str(), path) {
             ("GET", "/session") => self.session_json(&a),
             ("POST", "/logout") => self.logout(v, &a).await,
-            _ => api_error(
-                StatusCode::NOT_IMPLEMENTED,
-                "not_implemented",
-                "not implemented yet",
-            ),
+            _ => {
+                match tokio::time::timeout(
+                    super::api::HANDLER_TIMEOUT,
+                    self.api(sh, v, &a, req, path, body),
+                )
+                .await
+                {
+                    Ok(r) => r,
+                    Err(_) => api_error(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "timeout",
+                        "request timed out",
+                    ),
+                }
+            }
         }
     }
 
@@ -1096,7 +1170,7 @@ fn flow_binding(verifier: &str, nonce: &str) -> [u8; 32] {
     sha(format!("{verifier}.{nonce}").as_bytes())
 }
 
-fn is_json(h: &HeaderMap) -> bool {
+pub(super) fn is_json(h: &HeaderMap) -> bool {
     h.get(hyper::header::CONTENT_TYPE)
         .and_then(|x| x.to_str().ok())
         .is_some_and(|c| {
@@ -1106,7 +1180,7 @@ fn is_json(h: &HeaderMap) -> bool {
         })
 }
 
-fn denied_response(d: Denied) -> Response<Full<Bytes>> {
+pub(super) fn denied_response(d: Denied) -> Response<Full<Bytes>> {
     match d {
         Denied::Unauthorized(clear) => {
             let r = super::api_unauthorized();
@@ -1124,7 +1198,7 @@ fn denied_response(d: Denied) -> Response<Full<Bytes>> {
     }
 }
 
-fn forbidden() -> Response<Full<Bytes>> {
+pub(super) fn forbidden() -> Response<Full<Bytes>> {
     api_error(StatusCode::FORBIDDEN, "forbidden", "not permitted")
 }
 

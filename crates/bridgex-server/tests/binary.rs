@@ -97,3 +97,36 @@ fn sigterm_stops_a_running_server_cleanly() {
     };
     assert!(code.success(), "{code:?}");
 }
+
+#[test]
+fn hash_password_subcommand_prints_a_verifiable_hash_and_refuses_empty() {
+    use std::io::Write;
+    let run = |input: &str| {
+        let mut child = Command::new(BIN)
+            .arg("hash-password")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(input.as_bytes())
+            .unwrap();
+        child.wait_with_output().unwrap()
+    };
+    let out = run("a temporary password\n");
+    assert!(out.status.success());
+    let phc = String::from_utf8(out.stdout).unwrap();
+    assert!(phc.starts_with("$argon2id$"), "{phc}");
+    assert!(bridgex_server::verify_phc(
+        phc.trim(),
+        "a temporary password"
+    ));
+    let out = run("\n");
+    assert!(!out.status.success());
+    assert!(out.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("empty"));
+}

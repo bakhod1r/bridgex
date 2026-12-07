@@ -9,6 +9,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 use super::admin::{append, tx, AuditRow};
 use super::audit::AuditKey;
 use super::StoreError;
+use crate::admin_web::perm::Role;
 
 /// Username of the bootstrap super admin; reserved, cannot be created as a plain local user.
 pub const SUPER_USER: &str = "super";
@@ -98,8 +99,58 @@ pub fn create_user(
     if !valid_username(username) || username == SUPER_USER {
         return Err(StoreError::Invalid("invalid local username".into()));
     }
-    let identity = identity_of(username);
     let t = tx(conn)?;
+    insert_credential(&t, key, actor, username, phc, role, now, ip)?;
+    t.commit()?;
+    Ok(())
+}
+
+/// Creates the local credential **and** its `users` row (active, same role) in one
+/// transaction, so a failure leaves neither behind. A `users` row that already exists is kept.
+#[allow(clippy::too_many_arguments)]
+pub fn create_user_with_row(
+    conn: &mut Connection,
+    key: Option<&AuditKey>,
+    actor: &str,
+    username: &str,
+    phc: &str,
+    role: Role,
+    now: i64,
+    ip: Option<&str>,
+) -> Result<(), StoreError> {
+    if !valid_username(username) || username == SUPER_USER {
+        return Err(StoreError::Invalid("invalid local username".into()));
+    }
+    let t = tx(conn)?;
+    insert_credential(&t, key, actor, username, phc, role.as_str(), now, ip)?;
+    match super::users::create_user_in(
+        &t,
+        key,
+        actor,
+        now,
+        &identity_of(username),
+        super::users::UserStatus::Active,
+        role,
+    ) {
+        Ok(_) | Err(StoreError::Conflict(_)) => {}
+        Err(e) => return Err(e),
+    }
+    t.commit()?;
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn insert_credential(
+    t: &rusqlite::Transaction<'_>,
+    key: Option<&AuditKey>,
+    actor: &str,
+    username: &str,
+    phc: &str,
+    role: &str,
+    now: i64,
+    ip: Option<&str>,
+) -> Result<(), StoreError> {
+    let identity = identity_of(username);
     let taken: bool = t.query_row(
         "SELECT EXISTS(SELECT 1 FROM admin_credentials WHERE username = ?1)",
         [username],
@@ -118,8 +169,7 @@ pub fn create_user(
          VALUES (?1,?2,?3,1,?4)",
         params![identity, username, phc, now],
     )?;
-    audit(&t, key, actor, "local_user.create", &identity, ip, now)?;
-    t.commit()?;
+    audit(t, key, actor, "local_user.create", &identity, ip, now)?;
     Ok(())
 }
 
@@ -203,6 +253,48 @@ pub fn change_password(
     Ok(ended as u64)
 }
 
+/// An admin sets a temporary password for `username`: the new hash must be changed at the next
+/// sign-in (`must_change`), every session of the identity ends, and `password.reset` is audited
+/// with the acting admin, atomically. `NotFound` when the user has no credential row.
+pub fn reset_password(
+    conn: &mut Connection,
+    key: Option<&AuditKey>,
+    actor: &str,
+    username: &str,
+    phc: &str,
+    now: i64,
+    ip: Option<&str>,
+) -> Result<u64, StoreError> {
+    let identity = identity_of(username);
+    let t = tx(conn)?;
+    let n = t.execute(
+        "UPDATE admin_credentials SET phc = ?2, must_change = 1, password_changed_at = ?3 \
+         WHERE username = ?1",
+        params![username, phc, now],
+    )?;
+    if n == 0 {
+        return Err(StoreError::NotFound("local user".into()));
+    }
+    let ended = t.execute(
+        "DELETE FROM admin_sessions WHERE identity = ?1",
+        [&identity],
+    )?;
+    append(
+        &t,
+        key,
+        &AuditRow {
+            ts: now,
+            actor: actor.to_owned(),
+            action: "password.reset",
+            target: Some(identity),
+            details: serde_json::json!({ "sessions_ended": ended }),
+            ip: ip.map(str::to_owned),
+        },
+    )?;
+    t.commit()?;
+    Ok(ended as u64)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -236,6 +328,52 @@ mod tests {
             .unwrap()
             .map(Result::unwrap)
             .collect()
+    }
+
+    #[test]
+    fn create_with_row_is_all_or_nothing() {
+        let (_d, mut c) = conn();
+        c.execute_batch(
+            "CREATE TRIGGER boom BEFORE INSERT ON users BEGIN SELECT RAISE(ABORT,'injected'); END;",
+        )
+        .unwrap();
+        let r = create_user_with_row(
+            &mut c,
+            None,
+            "a",
+            "bob",
+            "phc",
+            crate::admin_web::perm::Role::Viewer,
+            1,
+            None,
+        );
+        assert!(r.is_err());
+        fn n(c: &Connection, t: &str) -> i64 {
+            c.query_row(&format!("SELECT COUNT(*) FROM {t}"), [], |r| r.get(0))
+                .unwrap()
+        }
+        assert_eq!(
+            (
+                n(&c, "admin_credentials"),
+                n(&c, "admin_identities"),
+                n(&c, "users"),
+                n(&c, "audit_log")
+            ),
+            (0, 0, 0, 0)
+        );
+        c.execute_batch("DROP TRIGGER boom").unwrap();
+        create_user_with_row(
+            &mut c,
+            None,
+            "a",
+            "bob",
+            "phc",
+            crate::admin_web::perm::Role::Viewer,
+            1,
+            None,
+        )
+        .unwrap();
+        assert_eq!((n(&c, "admin_credentials"), n(&c, "users")), (1, 1));
     }
 
     #[test]

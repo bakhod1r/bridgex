@@ -1,7 +1,7 @@
 //! A live tunnel and its pending-connection table.
 
 use std::net::IpAddr;
-use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::Arc;
 
 use bridgex_proto::{Protocol, ServerMsg};
@@ -57,6 +57,16 @@ pub struct Tunnel {
     pub request_limit: Option<crate::ratelimit::RequestBucket>,
     /// Set (once) when an admin or a block ended the tunnel; drives `close_reason = 'kicked'`.
     pub kick_reason: std::sync::OnceLock<String>,
+    /// Unix milliseconds until which new public connections are refused (admin pause);
+    /// `0` = not paused. Expiry is checked lazily, so a pause lifts itself.
+    pub paused_until: AtomicI64,
+}
+
+/// Current unix time in milliseconds.
+pub(crate) fn unix_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
 }
 
 /// Slot held by a data socket until it pairs or dies.
@@ -107,6 +117,28 @@ impl Tunnel {
         true
     }
 
+    /// Refuses new public connections until `until_ms` (unix ms).
+    pub fn pause_until(&self, until_ms: i64) {
+        self.paused_until.store(until_ms.max(1), Ordering::SeqCst);
+    }
+
+    /// Lifts a pause; `true` when the tunnel was paused.
+    pub fn resume(&self) -> bool {
+        self.paused_until.swap(0, Ordering::SeqCst) > unix_ms()
+    }
+
+    /// End of the active pause (unix ms), or `None` when not paused (or the pause ran out).
+    pub fn paused(&self) -> Option<i64> {
+        let until = self.paused_until.load(Ordering::SeqCst);
+        (until > unix_ms()).then_some(until)
+    }
+
+    /// Whole seconds (at least 1) until an active pause ends.
+    pub fn pause_retry_secs(&self) -> Option<u64> {
+        let left = self.paused()? - unix_ms();
+        Some(u64::try_from(left).unwrap_or(0).div_ceil(1000).max(1))
+    }
+
     pub(crate) fn close(&self) {
         self.cancel.cancel();
         self.closed.cancel();
@@ -154,7 +186,21 @@ mod tests {
             stats: TunnelStats::default(),
             request_limit: None,
             kick_reason: std::sync::OnceLock::new(),
+            paused_until: AtomicI64::new(0),
         }
+    }
+
+    #[test]
+    fn pause_lifts_itself_and_by_resume() {
+        let t = tunnel(1, 0, false);
+        assert!(t.paused().is_none() && !t.resume());
+        t.pause_until(unix_ms() + 60_000);
+        assert!(t.paused().is_some());
+        assert!((1..=60).contains(&t.pause_retry_secs().unwrap()));
+        assert!(t.resume());
+        assert!(t.paused().is_none() && t.pause_retry_secs().is_none());
+        t.pause_until(unix_ms() - 1);
+        assert!(t.paused().is_none(), "an elapsed pause is no pause");
     }
 
     #[test]

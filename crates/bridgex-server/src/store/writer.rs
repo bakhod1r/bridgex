@@ -2,7 +2,7 @@
 //! from async code: it never blocks or awaits; a full queue drops the event and counts it.
 
 use std::net::IpAddr;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError, SyncSender, TryRecvError};
 use std::sync::Arc;
 use std::thread::JoinHandle;
@@ -105,6 +105,13 @@ pub enum Event {
         ip: IpAddr,
         ts: i64,
     },
+    /// A `system` audit row raised by the data path (quota exceeded, pause expired).
+    Audit {
+        ts: i64,
+        action: &'static str,
+        target: String,
+        details: serde_json::Value,
+    },
 }
 
 /// Producer handle: bounded, lock-free from the caller's view, never blocks.
@@ -112,14 +119,29 @@ pub enum Event {
 pub struct EventSink {
     tx: SyncSender<Event>,
     dropped: IntCounter,
+    depth: Arc<AtomicUsize>,
+    capacity: usize,
 }
 
 impl EventSink {
     /// Queues `e`, or drops it and bumps the drop counter when the queue is full or closed.
     pub fn emit(&self, e: Event) {
+        // Counted before the send so the writer's decrement can never run first.
+        self.depth.fetch_add(1, Ordering::Relaxed);
         if self.tx.try_send(e).is_err() {
+            self.depth.fetch_sub(1, Ordering::Relaxed);
             self.dropped.inc();
         }
+    }
+
+    /// Events queued and not yet committed (approximate).
+    pub fn queue_depth(&self) -> usize {
+        self.depth.load(Ordering::Relaxed)
+    }
+
+    /// Queue capacity (`state.event_queue`).
+    pub fn queue_capacity(&self) -> usize {
+        self.capacity
     }
 
     /// Events dropped so far.
@@ -284,6 +306,11 @@ impl WriterHandle {
         self.live.subscribe()
     }
 
+    /// Sender side of the live ticks, so the console can subscribe per stream.
+    pub fn live_sender(&self) -> broadcast::Sender<LiveTick> {
+        self.live.clone()
+    }
+
     /// Stops the writer: drains (bounded), flushes rollups, checkpoints and joins. Blocking;
     /// call from `spawn_blocking` inside async code.
     pub fn shutdown(mut self) {
@@ -311,7 +338,10 @@ pub fn spawn(
     let stop = Arc::new(AtomicBool::new(false));
     let stats = Arc::new(WriterStats::default());
     let sampler = RowSampler::new(cfg.log_rows, cfg.sample_rate);
+    let depth = Arc::new(AtomicUsize::new(0));
+    let capacity = cfg.queue.max(1);
     let mut w = Writer {
+        depth: Arc::clone(&depth),
         conn,
         rollups: Rollups::new(cfg.rollup_key_cap),
         cfg,
@@ -333,7 +363,12 @@ pub fn spawn(
             source,
         })?;
     Ok((
-        EventSink { tx, dropped },
+        EventSink {
+            tx,
+            dropped,
+            depth,
+            capacity,
+        },
         WriterHandle {
             stop,
             join: Some(join),
@@ -344,6 +379,7 @@ pub fn spawn(
 }
 
 struct Writer {
+    depth: Arc<AtomicUsize>,
     conn: Connection,
     rollups: Rollups,
     cfg: WriterConfig,
@@ -427,9 +463,19 @@ impl Writer {
         match retention::prune(&self.conn, &self.cfg.retention, now, self.cfg.prune_chunk) {
             Ok(r) => {
                 self.stats.prunes.fetch_add(1, Ordering::Relaxed);
+                self.set_meta("last_retention_at", now);
                 tracing::debug!(?r, "store: retention pass");
             }
             Err(e) => tracing::warn!(error = %e, "store: retention failed"),
+        }
+    }
+
+    fn set_meta(&self, key: &str, ts: i64) {
+        if let Err(e) = self.conn.execute(
+            "INSERT OR REPLACE INTO meta (k, v) VALUES (?1, ?2)",
+            params![key, ts.to_string()],
+        ) {
+            tracing::warn!(error = %e, key, "store: meta write failed");
         }
     }
 
@@ -457,6 +503,8 @@ impl Writer {
             ..LiveTick::default()
         };
         let n = batch.len() as u64;
+        // Every queued event was counted by `emit` first, so this cannot underflow.
+        self.depth.fetch_sub(batch.len(), Ordering::Relaxed);
         let result = (|| -> Result<(), StoreError> {
             let tx = self
                 .conn
@@ -486,6 +534,7 @@ impl Writer {
                 self.stats.events.fetch_add(n, Ordering::Relaxed);
                 if rollups_due {
                     self.last_rollup_flush = Instant::now();
+                    self.set_meta("last_rollup_at", tick.at);
                 }
                 self.log_anchor();
                 if n > 0 {
@@ -601,6 +650,25 @@ fn apply(
                 t.bytes_out as i64
             ])?;
             *active = active.saturating_sub(1);
+        }
+        Event::Audit {
+            ts,
+            action,
+            target,
+            details,
+        } => {
+            audit::append(
+                conn,
+                audit_key,
+                ts,
+                &AuditEntry {
+                    actor: "system",
+                    action,
+                    target: Some(&target),
+                    details: &details,
+                    ip: None,
+                },
+            )?;
         }
         Event::LastSeen { user_key, ts } => {
             conn.prepare_cached("UPDATE users SET last_seen_at = ?2 WHERE user_key = ?1")?

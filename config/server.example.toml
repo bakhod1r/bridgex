@@ -46,29 +46,56 @@ shutdown_grace_secs = 30
 # allow_any_user = false       # explicit opt-in for any valid GitHub account
 # cache_ttl_secs = 600
 
-# Admin console (see ADMIN_PLAN.md). Everything below is OFF unless [state] and
-# [admin] enabled = true are set; without [state] the server behaves as before.
+# Admin console (README "Admin console", design in ADMIN_PLAN.md). Everything below is OFF unless
+# [state] and [admin] enabled = true are set; without [state] the server behaves as before and
+# creates no files. Secret files must be mode 0600.
 # [state]
-# dir = "/var/lib/bridgex"        # SQLite lives at <dir>/bridgex.db
+# dir = "/var/lib/bridgex"        # SQLite at <dir>/bridgex.db (systemd: StateDirectory=bridgex)
+# audit_key_file = "/opt/bridgex/audit.key"   # 32+ bytes, 0600: HMACs the audit hash chain (unset = unkeyed + warning)
+# event_queue = 8192
+# writer_batch = 500
+# writer_flush_ms = 1000
 # [retention]
 # request_log_days = 30
+# request_log_max_rows = 5000000
+# minute_rollup_days = 7
+# hour_rollup_days = 400
+# tunnel_history_days = 90        # the audit log is never pruned automatically
 # [request_log]
 # enabled = true                  # false: rollups only, no per-request rows
 # ip_mode = "truncated"           # "truncated" (IPv4 /24, IPv6 /48) | "full" | "none"
-# log_paths = true                # false: only the first path segment ("/api/…")
+# log_paths = true                # false: only the first path segment ("/api/...")
 # sample_rate = 1.0               # 0.0-1.0, request rows only; rollups are never sampled
 # [admin]
 # enabled = true
-# host = ""                       # default: domain; must not be a subdomain of it
-# admin_users = ["alice"]         # GitHub logins; second OAuth app, web login only
+# host = "console.example.net"    # default: domain. Prefer a separate registrable domain; it must not be a tunnel host
+# # Sign-in methods: at least one of github, google, local_login. Groups are all-or-none.
+# admin_users = ["alice"]         # GitHub logins; a SECOND OAuth app (web flow), callback https://<host>/admin/auth/github/callback
 # github_client_id = "..."
 # github_client_secret_file = "/opt/bridgex/github_oauth_secret"
-# # At least one sign-in method (github, google or local_login) is required; groups are all-or-none.
-# google_client_id = "..."
+# google_client_id = "..."        # callback https://<host>/admin/auth/google/callback
 # google_client_secret_file = "/opt/bridgex/google_oauth_secret"
 # admin_emails = ["alice@example.com"]
 # local_login = true              # sign in as "super"; the temporary password must be changed first
-# super_admin_password_hash_file = "/opt/bridgex/super_admin.phc"   # argon2id PHC, mode 0600
+# super_admin_password_hash_file = "/opt/bridgex/super_admin.phc"   # `bridgex-server hash-password`, mode 0600
 # local_users = false             # super admin may create more users; needs local_login
+# session_idle_mins = 30
+# session_max_hours = 12
+# login_per_min = 10              # per client IP (IPv6 /64)
+# login_global_per_min = 60       # all IPs together
+# sse_max_clients = 32            # open /admin/api/stream connections; more get 503
+# sse_tick_secs = 2               # stream tick (1..=60); the session is re-checked every tick
+# # Anomaly detectors (GET /admin/api/anomalies); deterministic, no learning.
+# anomaly_window_mins = 5         # current window, compared with the hour before it
+# anomaly_5xx_ratio = 0.25        # 5xx share of the window that raises error_spike
+# anomaly_min_requests = 50       # volume floor for error_spike and traffic_spike
+# anomaly_traffic_factor = 5.0    # window rate over the trailing per-window average
+# anomaly_auth_failures = 20      # failed sign-ins per address prefix in 10 min
+# anomaly_new_tunnels = 20        # tunnels one user opened in 10 min
+# # dev_insecure_http = false     # local development only; needs a loopback http_addr and no trusted_proxies
 # [registration]
 # mode = "allow_list"             # "approval" needs [state] and [github]
+# default_max_tunnels = 0         # 0 = limits.tunnels_per_user
+#
+# Backups: `bridgex-server backup <file> --config <this file>` and `restore-check <file>`;
+# daily timer in deploy/systemd/bridgex-backup.*; see README "Backup, restore, rollback".

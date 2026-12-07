@@ -174,6 +174,7 @@ async fn run(stream: PublicStream, peer: SocketAddr, sh: &Arc<Shared>) -> Result
     )
     .await?;
     tracing::info!(%peer, user = %tunnel.user, host = %tunnel.hostname, "tunnel opened");
+    sh.console.tunnel("opened", &tunnel, String::new());
     if let Some(ev) = &sh.events {
         ev.emit(Event::TunnelOpened(TunnelOpenedEvent {
             tunnel_id: tunnel.id.clone(),
@@ -218,6 +219,17 @@ async fn run(stream: PublicStream, peer: SocketAddr, sh: &Arc<Shared>) -> Result
     // Registry entries, port, user slot and splices go away here, on every exit path.
     drop(guard);
     let _ = timeout(FLUSH_TIMEOUT * 3, writer).await;
+    sh.console.tunnel(
+        "closed",
+        &tunnel,
+        match exit {
+            Exit::Closed => "client",
+            Exit::Shutdown => "shutdown",
+            Exit::Dead => "dead",
+            Exit::Kicked => "kicked",
+        }
+        .to_owned(),
+    );
     if let Some(ev) = &sh.events {
         let n = std::sync::atomic::Ordering::Relaxed;
         ev.emit(Event::TunnelClosed(TunnelClosedEvent {

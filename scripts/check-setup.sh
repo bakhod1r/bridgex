@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# ok/bad only print, so `A && ok || bad` is safe here.
+# shellcheck disable=SC2015
 # Verify a bridgex deployment from the outside: DNS, certificate, ports, edge.
 #   scripts/check-setup.sh tunnel.example.com [server-ip]
 # Needs: dig, openssl, curl, nc. Exit code 0 only if every check passes.
@@ -31,7 +33,7 @@ if [ -z "$cert" ]; then
   bad "no TLS certificate on the control port" "set tls_cert/tls_key in server.toml (plaintext control exposes tokens)"
 else
   sans="$(echo "$cert" | openssl x509 -noout -ext subjectAltName 2>/dev/null | tr ',' '\n' | sed -n 's/.*DNS:\(.*\)/\1/p' | tr -d ' ')"
-  echo "$sans" | grep -qx "$DOMAIN" && ok "certificate covers $DOMAIN" || bad "certificate does not cover $DOMAIN (SANs: $(echo $sans))" "issue a cert for $DOMAIN and *.$DOMAIN"
+  echo "$sans" | grep -qx "$DOMAIN" && ok "certificate covers $DOMAIN" || bad "certificate does not cover $DOMAIN (SANs: ${sans//$'\n'/ })" "issue a cert for $DOMAIN and *.$DOMAIN"
   echo "$sans" | grep -qx "\*.$DOMAIN" && ok "certificate covers *.$DOMAIN" || bad "certificate does not cover *.$DOMAIN" "wildcard certs need the DNS-01 challenge"
   end="$(echo "$cert" | openssl x509 -noout -enddate | cut -d= -f2)"
   if echo "$cert" | openssl x509 -noout -checkend $((14*86400)) >/dev/null; then ok "certificate valid until $end"; else bad "certificate expires within 14 days ($end)" "check certbot renewal and the deploy hook"; fi

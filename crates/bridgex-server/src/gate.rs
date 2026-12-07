@@ -5,7 +5,7 @@
 //! Every admin mutation goes through [`Access`], which commits it (with its audit row) and then
 //! rebuilds the snapshots; a block also kicks the user's live tunnels at once.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
 use std::sync::{Arc, PoisonError, RwLock};
 use std::time::{Duration, Instant};
@@ -69,6 +69,19 @@ pub struct Access {
     snap: RwLock<Arc<Snapshots>>,
     reload_lock: tokio::sync::Mutex<()>,
     recent: DashMap<String, Instant>,
+    /// Bytes each user moved today (UTC), charged when a public connection ends.
+    usage: DashMap<String, DayUsage>,
+}
+
+const DAY_MS: i64 = 86_400_000;
+
+/// One user's byte count for one UTC day.
+#[derive(Debug, Default)]
+struct DayUsage {
+    day: i64,
+    bytes: u64,
+    /// The `quota.exceeded` audit row of that day was already queued.
+    audited: bool,
 }
 
 /// `YYYY-MM-DDTHH:MM:SSZ` for a unix-millisecond timestamp.
@@ -111,9 +124,139 @@ impl Access {
             snap: RwLock::new(Arc::new(Snapshots::default())),
             reload_lock: tokio::sync::Mutex::new(()),
             recent: DashMap::new(),
+            usage: DashMap::new(),
         });
         a.reload().await?;
+        a.seed_usage().await?;
         Ok(a)
+    }
+
+    /// Restores today's counters from the minute rollups, so a restart does not hand every
+    /// user a fresh daily budget.
+    async fn seed_usage(&self) -> Result<(), StoreError> {
+        let day = (self.clock)().div_euclid(DAY_MS);
+        let first_minute = day * 1440;
+        let day_start = day * DAY_MS;
+        let (rows, audited) = self
+            .store
+            .read(move |c| {
+                let mut st = c.prepare(
+                    "SELECT user_key, SUM(bytes_in + bytes_out) FROM usage_minute \
+                     WHERE minute >= ?1 AND user_key <> '' GROUP BY user_key",
+                )?;
+                let r = st
+                    .query_map([first_minute], |r| {
+                        Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+                    })?
+                    .collect::<Result<Vec<_>, _>>()?;
+                // Users whose `quota.exceeded` row for today is already on disk: a restart
+                // must not emit a second one.
+                let mut st = c.prepare(
+                    "SELECT DISTINCT target FROM audit_log \
+                     WHERE action = 'quota.exceeded' AND ts >= ?1 AND target IS NOT NULL",
+                )?;
+                let done = st
+                    .query_map([day_start], |r| r.get::<_, String>(0))?
+                    .collect::<Result<HashSet<_>, _>>()?;
+                Ok((r, done))
+            })
+            .await?;
+        for (key, bytes) in rows {
+            let audited = audited.contains(&format!("user:{key}"));
+            self.usage.insert(
+                key,
+                DayUsage {
+                    day,
+                    bytes: u64::try_from(bytes).unwrap_or(0),
+                    audited,
+                },
+            );
+        }
+        Ok(())
+    }
+
+    /// `bytes_per_day` of `user_key` when a budget applies (`0` and unset are unlimited).
+    fn daily_quota(&self, user_key: &str) -> Option<u64> {
+        let snap = self.snap();
+        let q = snap.users.get(user_key)?.limits.bytes_per_day?;
+        u64::try_from(q).ok().filter(|q| *q > 0)
+    }
+
+    /// Adds `bytes` to the user's count for today. Crossing the budget queues one
+    /// `quota.exceeded` audit row per user per UTC day.
+    pub fn charge(&self, user_key: &str, bytes: u64) {
+        if bytes == 0 {
+            return;
+        }
+        let now = (self.clock)();
+        let day = now.div_euclid(DAY_MS);
+        let (used, already) = {
+            let mut e = self.usage.entry(user_key.to_owned()).or_default();
+            if e.day != day {
+                *e = DayUsage {
+                    day,
+                    ..DayUsage::default()
+                };
+            }
+            e.bytes = e.bytes.saturating_add(bytes);
+            (e.bytes, e.audited)
+        };
+        let Some(quota) = self.daily_quota(user_key) else {
+            return;
+        };
+        if used >= quota && !already {
+            self.note_exceeded(user_key, quota, used, now);
+        }
+    }
+
+    /// Queues the day's single `quota.exceeded` audit row for `user_key`.
+    fn note_exceeded(&self, user_key: &str, quota: u64, used: u64, now: i64) {
+        let day = now.div_euclid(DAY_MS);
+        let first = self.usage.get_mut(user_key).is_some_and(|mut e| {
+            let first = !e.audited && e.day == day;
+            e.audited |= first;
+            first
+        });
+        if first {
+            if let Some(ev) = &self.events {
+                ev.emit(Event::Audit {
+                    ts: now,
+                    action: "quota.exceeded",
+                    target: format!("user:{user_key}"),
+                    details: serde_json::json!({
+                        "quota_bytes": quota,
+                        "used_bytes": used,
+                        "day": &rfc3339(day * DAY_MS)[..10],
+                    }),
+                });
+            }
+        }
+    }
+
+    /// Bytes `user_key` moved so far today (UTC).
+    pub fn used_today(&self, user_key: &str) -> u64 {
+        let day = (self.clock)().div_euclid(DAY_MS);
+        self.usage
+            .get(user_key)
+            .filter(|e| e.day == day)
+            .map_or(0, |e| e.bytes)
+    }
+
+    /// Seconds until UTC midnight when `user_key` is over its daily budget, else `None`.
+    pub fn over_budget(&self, user_key: &str) -> Option<u64> {
+        let used = self.used_today(user_key);
+        if used == 0 {
+            return None;
+        }
+        let quota = self.daily_quota(user_key)?;
+        if used < quota {
+            return None;
+        }
+        let now = (self.clock)();
+        // Covers a budget lowered after the usage was already counted.
+        self.note_exceeded(user_key, quota, used, now);
+        let left = (now.div_euclid(DAY_MS) + 1) * DAY_MS - now;
+        Some(u64::try_from(left).unwrap_or(1).div_ceil(1000).max(1))
     }
 
     fn snap(&self) -> Arc<Snapshots> {
@@ -206,6 +349,12 @@ impl Access {
         let key = user.as_str();
         let is_file = !key.contains(':');
         let now = (self.clock)();
+        if let Some(secs) = self.over_budget(key) {
+            return Err(format!(
+                "daily byte quota exceeded; resets at {}",
+                rfc3339(now + i64::try_from(secs).unwrap_or(0) * 1000)
+            ));
+        }
         match self.snap().users.get(key) {
             Some(u) => match u.status {
                 UserStatus::Blocked => Err(MSG_BLOCKED.to_owned()),
@@ -289,7 +438,12 @@ impl Access {
         found
     }
 
-    // ---- mutations (A6 wires these to HTTP) ------------------------------------------
+    /// Read pool of the database (console API reads).
+    pub(crate) fn store(&self) -> &Store {
+        &self.store
+    }
+
+    // ---- mutations (used by the console API) ------------------------------------------
 
     pub async fn create_user(
         &self,
@@ -301,6 +455,36 @@ impl Access {
         let (actor, uk) = (actor.to_owned(), user_key.to_owned());
         self.mutate(move |c, k, ts| users::create_user(c, k, &actor, ts, &uk, status, role))
             .await
+    }
+
+    /// Creates a local console user's credential and `users` row in one transaction.
+    pub async fn create_local_user(
+        &self,
+        actor: &str,
+        username: &str,
+        phc: &str,
+        role: Role,
+        ip: Option<&str>,
+    ) -> Result<(), StoreError> {
+        let (actor, username, phc, ip) = (
+            actor.to_owned(),
+            username.to_owned(),
+            phc.to_owned(),
+            ip.map(str::to_owned),
+        );
+        self.mutate(move |c, k, ts| {
+            crate::store::local::create_user_with_row(
+                c,
+                k,
+                &actor,
+                &username,
+                &phc,
+                role,
+                ts,
+                ip.as_deref(),
+            )
+        })
+        .await
     }
 
     pub async fn approve(&self, actor: &str, user_key: &str) -> Result<(), StoreError> {
@@ -498,6 +682,154 @@ impl Authenticator for GatedAuth {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::net::IpAddr;
+
+    async fn access_at(
+        dir: &std::path::Path,
+        clock: Clock,
+        events: Option<EventSink>,
+    ) -> Arc<Access> {
+        let store = Store::open(dir).unwrap();
+        let ip: IpAddr = "127.0.0.1".parse().unwrap();
+        let registry = Registry::new(crate::registry::RegistryParams {
+            domain: "t.dev",
+            admin_host: "console.t.dev",
+            private_bind_ip: ip,
+            private_ports: crate::registry::PortAllocator::new(0, 0),
+            public_bind_ip: ip,
+            public_ports: crate::registry::PortAllocator::new(0, 0),
+            tunnels_per_user: 3,
+            conns_per_tunnel: 4,
+            unpaired_per_tunnel: 8,
+            unpaired_per_ip: 8,
+            pair_control_only: false,
+            conns_per_ip_per_tunnel: 0,
+            name_hold_secs: 0,
+        });
+        Access::new(AccessParams {
+            db: AdminDb::new(&store, None).unwrap(),
+            store,
+            registry,
+            mode: RegistrationMode::AllowList,
+            default_max_tunnels: 0,
+            clock,
+            events,
+        })
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn daily_budget_resets_at_utc_midnight_and_zero_is_unlimited() {
+        use std::sync::atomic::{AtomicI64, Ordering};
+        let dir = tempfile::tempdir().unwrap();
+        let now = Arc::new(AtomicI64::new(5 * DAY_MS + 23 * 3_600_000));
+        let n2 = Arc::clone(&now);
+        let a = access_at(
+            dir.path(),
+            Arc::new(move || n2.load(Ordering::SeqCst)),
+            None,
+        )
+        .await;
+        a.create_user("t", "github:u", UserStatus::Active, Role::Viewer)
+            .await
+            .unwrap();
+        let limits = |q| LimitsPatch {
+            bytes_per_day: Some(q),
+            ..LimitsPatch::default()
+        };
+        a.set_limits("t", "github:u", limits(100)).await.unwrap();
+        a.charge("github:u", 99);
+        assert_eq!(a.over_budget("github:u"), None, "one byte left");
+        a.charge("github:u", 1);
+        // 23:00 UTC: an hour to midnight.
+        assert_eq!(a.over_budget("github:u"), Some(3600));
+        assert!(a.admit(&UserId::from("github:u"), None).is_err());
+        now.store(6 * DAY_MS, Ordering::SeqCst);
+        assert_eq!(
+            a.over_budget("github:u"),
+            None,
+            "a new UTC day starts empty"
+        );
+        assert_eq!(a.used_today("github:u"), 0);
+        a.charge("github:u", 100);
+        assert_eq!(a.over_budget("github:u"), Some(86_400));
+        // Zero and unset are unlimited, however much was moved.
+        a.set_limits("t", "github:u", limits(0)).await.unwrap();
+        a.charge("github:u", 1 << 40);
+        assert_eq!(a.over_budget("github:u"), None);
+        assert!(a.admit(&UserId::from("github:u"), None).is_ok());
+        a.set_limits("t", "github:u", LimitsPatch::default())
+            .await
+            .unwrap();
+        assert_eq!(a.over_budget("github:u"), None);
+    }
+
+    #[tokio::test]
+    async fn restart_restores_todays_usage_from_the_rollups() {
+        let dir = tempfile::tempdir().unwrap();
+        let clock: Clock = Arc::new(|| 5 * DAY_MS + 3_600_000);
+        {
+            let a = access_at(dir.path(), Arc::clone(&clock), None).await;
+            a.create_user("t", "github:u", UserStatus::Active, Role::Viewer)
+                .await
+                .unwrap();
+            let c = Store::open(dir.path())
+                .unwrap()
+                .writer_connection()
+                .unwrap();
+            let today = 5 * 1440 + 60;
+            for (minute, user, bytes) in [
+                (today, "github:u", 70),
+                (today - 1441, "github:u", 1000),
+                (today, "", 5),
+            ] {
+                c.execute(
+                    "INSERT INTO usage_minute VALUES (?1, ?2, 'h', 1, 1, 0, 0, 0, 0, ?3, 0, x'')",
+                    rusqlite::params![minute, user, bytes],
+                )
+                .unwrap();
+            }
+            drop(a);
+        }
+        let a = access_at(dir.path(), clock, None).await;
+        assert_eq!(a.used_today("github:u"), 70, "only today's minutes count");
+        assert!(!a.usage.get("github:u").unwrap().audited);
+    }
+
+    #[tokio::test]
+    async fn restart_does_not_re_audit_an_exceeded_quota() {
+        let dir = tempfile::tempdir().unwrap();
+        let clock: Clock = Arc::new(|| 5 * DAY_MS + 3_600_000);
+        {
+            let _a = access_at(dir.path(), Arc::clone(&clock), None).await;
+            let c = Store::open(dir.path())
+                .unwrap()
+                .writer_connection()
+                .unwrap();
+            c.execute(
+                "INSERT INTO usage_minute VALUES (?1, 'github:u', 'h', 1, 1, 0, 0, 0, 0, 500, 0, x'')",
+                [5 * 1440 + 60],
+            )
+            .unwrap();
+            for (ts, target) in [
+                (5 * DAY_MS + 1000, "user:github:u"),
+                (4 * DAY_MS + 1000, "user:github:other"),
+            ] {
+                c.execute(
+                    "INSERT INTO audit_log (ts, actor, action, target, prev_hash, hash) \
+                     VALUES (?1, 'x', 'quota.exceeded', ?2, x'00', x'00')",
+                    rusqlite::params![ts, target],
+                )
+                .unwrap();
+            }
+        }
+        let a = access_at(dir.path(), clock, None).await;
+        assert!(
+            a.usage.get("github:u").unwrap().audited,
+            "today's row exists"
+        );
+    }
 
     #[test]
     fn rfc3339_known_instants() {

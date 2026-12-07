@@ -32,25 +32,103 @@
 - **Request inspector** (`bridgex-debug`) to see every request that goes through a tunnel.
 - **Auth**: token file or GitHub login with allow-lists.
 
-## Admin console (in development)
+## Admin console
 
-The server will serve an approval-gated admin console at `https://<domain>/admin`: live tunnels, per-user
-requests, traffic and rate limits, statistics, an audit log and a setup checker. Sign-in is GitHub or Google.
-The screenshots below come from the design mock in [`console-mock/`](console-mock) (simulated data);
-the real console is built in phases, see [`ADMIN_PLAN.md`](ADMIN_PLAN.md).
+An optional web console served by `bridgex-server` itself (SQLite state, embedded single-page app, no CDN). It is **off by default**: without `[state]` and `[admin] enabled = true` the server behaves exactly as before and creates no files.
 
-![Admin console tour: sign-in, first-login password, overview, tunnel pause, users, roles and limits, tokens, statistics, setup checks](docs/assets/console-tour.gif)
+### What exists today
 
-| | |
-|---|---|
-| ![Sign in with GitHub or Google](docs/assets/screenshots/login.png) | ![Overview with KPIs, traffic and status codes](docs/assets/screenshots/overview.png) |
-| **Sign in**: GitHub and Google, new accounts wait for approval | **Overview**: KPIs, traffic, status codes, top users |
-| ![Users with requests, traffic and per-user rate limits](docs/assets/screenshots/users.png) | ![Statistics: bandwidth, latency percentiles, distribution](docs/assets/screenshots/statistics.png) |
-| **Users**: requests, traffic, editable rate limit, approve/block | **Statistics**: bandwidth, p50/p95/p99, distribution |
-| ![Setup and DNS checks](docs/assets/screenshots/setup-dns.png) | ![Collapsed sidebar](docs/assets/screenshots/sidebar-collapsed.png) |
-| **Setup & DNS**: records, `server.toml`, one-click checks | **Collapsible sidebar** |
+- **Sign-in**: GitHub OAuth (web flow, second OAuth app, `admin_users` allow-list), Google OIDC (`admin_emails`) and a local super admin (`local_login`, argon2id hash, forced password change at first sign-in, optional `local_users`). At least one method must be configured. Sessions are `__Host-` HttpOnly cookies with CSRF protection and idle/absolute timeouts; login attempts are rate limited.
+- **Roles**: `admin`, `member`, `viewer`, fixed in code and shown read-only on the Roles page.
+- **JSON API** under `/admin/api`: tunnels (kick, pause, resume), users (approve, block, quotas), API tokens, local users, activity, audit log, IP blocks, reserved names, statistics, anomalies, system info. Every mutation writes a hash-chained audit row.
+- **SPA** under `/admin/`: Overview (KPIs, traffic, status classes, latency percentiles, anomalies), Tunnels, Activity, Users, Roles, Setup (IP blocks, reserved names, rules, system), Audit.
+- **Live updates**: Server-Sent Events at `/admin/api/stream` (capped by `sse_max_clients`).
+- **Statistics**: minute and hour rollups, request log with configurable IP truncation and retention.
+- **Quotas**: per-user `max_tunnels`, `requests_per_min`, `bytes_per_day` (charged about every second while a connection runs, which is cut once the budget is crossed), enforced on the hot path; `registration.mode = "approval"` queues new GitHub users as pending.
+- **Operations**: online database backup and verification (`bridgex-server backup`, `restore-check`), automatic pre-migration copy, daily backup timer, pre-deploy backup and rollback scripts (see the runbook below).
 
-Preview the mock locally: `python3 console-mock/serve.py 8088`, then open the URL it prints.
+### What does not exist yet
+
+- The abuse **rules engine**: rules are listed read-only; nothing creates, edits or fires them (no automatic suspension or IP blocks from rules).
+- **Role editing** and custom roles (roles are read-only).
+- The **4-streams-per-session** SSE cap (only the global `sse_max_clients` applies).
+- A separate **Statistics page** with zoom (statistics appear on Overview), and the user self-service page.
+- Fonts and an icon sprite file (system fonts, inline icons).
+- The screenshots in `docs/assets` and `console-mock/` come from the design mock with simulated data, not from the live console.
+
+![Admin console design mock: sign-in, first-login password, overview, tunnel pause, users, roles and limits, tokens, statistics, setup checks](docs/assets/console-tour.gif)
+
+### Setup walkthrough
+
+1. **State and secrets.** The systemd unit creates the state directory (`StateDirectory=bridgex`, `/var/lib/bridgex`, mode 0700). Create an audit key:
+
+   ```sh
+   head -c 48 /dev/urandom | base64 | sudo install -m 600 -o bridgex -g bridgex /dev/stdin /opt/bridgex/audit.key
+   ```
+
+2. **Pick sign-in methods** (any combination; each group is all-or-none):
+   - **GitHub**: Settings, Developer settings, OAuth Apps, New. Homepage `https://<console host>/`, callback `https://<console host>/admin/auth/github/callback`. This must be a *second* app, not the device-flow app the CLI uses. Put the client secret in a 0600 file and set `github_client_id`, `github_client_secret_file`, `admin_users = ["your-login"]`.
+   - **Google**: Cloud Console, APIs and Services, Credentials, Create OAuth client ID (Web application). Authorized redirect URI `https://<console host>/admin/auth/google/callback`. Set `google_client_id`, `google_client_secret_file`, `admin_emails = ["you@example.com"]`.
+   - **Local super admin**: `printf '%s\n' "$TEMP_PW" | bridgex-server hash-password > /opt/bridgex/super_admin.phc && chmod 600 /opt/bridgex/super_admin.phc`, then `local_login = true` and `super_admin_password_hash_file`. Sign in as `super`; the console forces a new password first.
+3. **Config.** Uncomment and fill the `[state]`, `[admin]`, `[retention]`, `[request_log]` blocks in [`config/server.example.toml`](config/server.example.toml). Secret files must be mode 0600. Restart with `systemctl restart bridgex` and read `journalctl -u bridgex` for warnings (for example `admin.host` equal to `domain`).
+4. **Console host.** Serve the console on a **separate registrable domain** (for example `console.example.net`, not `console.tunnel.example.com`): tunnel owners control `*.tunnel.example.com`, and cookie and same-site protections only hold when the console does not share a registrable domain with tunnel content. Set `admin.host = "console.example.net"`. Hosting on the tunnel apex works but the server warns at startup.
+5. **nginx for the console host** (TLS terminated by nginx, proxy to the HTTP listener; list nginx in `trusted_proxies`):
+
+   ```nginx
+   server {
+       listen 443 ssl;
+       server_name console.example.net;
+       ssl_certificate     /etc/letsencrypt/live/console.example.net/fullchain.pem;
+       ssl_certificate_key /etc/letsencrypt/live/console.example.net/privkey.pem;
+
+       location / {
+           proxy_pass http://127.0.0.1:8081;
+           proxy_http_version 1.1;
+           proxy_set_header Host $host;
+           proxy_set_header X-Forwarded-For $remote_addr;
+           proxy_set_header X-Forwarded-Proto https;
+       }
+       # Server-Sent Events: must not be buffered, and the stream is long lived.
+       location = /admin/api/stream {
+           proxy_pass http://127.0.0.1:8081;
+           proxy_http_version 1.1;
+           proxy_set_header Host $host;
+           proxy_set_header X-Forwarded-For $remote_addr;
+           proxy_set_header X-Forwarded-Proto https;
+           proxy_set_header Connection "";
+           proxy_buffering off;
+           proxy_cache off;
+           proxy_read_timeout 1h;
+           add_header X-Accel-Buffering no;
+       }
+   }
+   ```
+
+   WebSocket upgrade headers are not needed; the stream is plain SSE over HTTP/1.1.
+6. **First sign-in**, then approve pending users under Users and check the audit chain on the Audit page.
+
+### Backup, restore, rollback (runbook)
+
+All commands run on the server; none needs the service stopped except the restore.
+
+- **Backup now**: `sudo -u bridgex /opt/bridgex/bin/bridgex-server backup /var/lib/bridgex/backups/manual-$(date -u +%Y%m%dT%H%M%SZ).db --config /opt/bridgex/server.toml`. It takes a consistent snapshot (SQLite `VACUUM INTO`: the audit rows and the chain anchor always match), writes mode 0600, refuses to overwrite and verifies the copy before reporting success.
+- **Verify a backup**: `bridgex-server restore-check <file> --config /opt/bridgex/server.toml` opens it read-only, runs `PRAGMA integrity_check`, checks the schema version is not newer than the binary and verifies the audit hash chain (the key comes from `--config` or `--audit-key-file`; a keyed log fails without it).
+- **Daily backups**: install `deploy/bridgex-backup` to `/usr/local/sbin/` and `deploy/systemd/bridgex-backup.service` plus `.timer` to `/etc/systemd/system/`, then `systemctl enable --now bridgex-backup.timer`. It writes `/var/lib/bridgex/backups/bridgex-<UTC>.db` as the `bridgex` user, verifies each file and keeps the newest 14 (`BRIDGEX_BACKUP_KEEP`, set with `systemctl edit bridgex-backup`). With a custom `[state]` dir the unit needs a drop-in, because it hardcodes `/var/lib/bridgex`: run `systemctl edit bridgex-backup` and add `[Unit]` / `ConditionPathExists=` (empty, resets the list) / `ConditionPathExists=<dir>/bridgex.db`, then `[Service]` / `ReadWritePaths=<dir>`; do the same `ReadWritePaths=<dir>` for `bridgex.service`. Backups sit on the same disk: copy them off the host (rsync, restic) for real disaster recovery. They hold user data, token hashes and the audit log, so protect them like the database.
+- **Restore**: `systemctl stop bridgex`; `restore-check` the chosen file; copy it over `/var/lib/bridgex/bridgex.db` (owner `bridgex`, mode 0600) and delete any stale `bridgex.db-wal` and `bridgex.db-shm` beside it; `systemctl start bridgex`. Rows written after the backup are lost.
+- **Migrations**: a newer binary applies schema migrations at start. Before migrating an existing database it writes `bridgex.db.pre-v<N>.bak` (consistent copy, mode 0600) in the state directory; a failed migration rolls back.
+- **Downgrade policy**: a binary only runs a database whose schema version is less than or equal to the one it knows. An older binary on a newer database refuses to start with `database schema version N is newer than this binary supports`. Rolling back across a schema change therefore means restoring the matching backup (`bridgex.db.pre-v<N>.bak` or a pre-deploy backup) first. Rolling back between releases with the same schema needs no database change.
+- **Deploy** (`deploy/bridgex-deploy`): when `/var/lib/bridgex/bridgex.db` exists it writes `backups/pre-deploy-<tag>-<UTC>.db` with the new binary before switching (a failed backup aborts the deploy; the 10 newest by modification time are kept and the one just made is never pruned). If the health check fails it restores the previous release symlink and restarts; the pre-deploy backup is kept and is what to restore if the new release already migrated the database.
+- **Roll back a release**: `sudo /usr/local/sbin/bridgex-rollback <tag>` switches to an installed `/opt/bridgex/releases/<tag>`, restarts, waits for `/healthz` and puts the previous release back if it is not healthy. It never touches the database.
+- **Upgrade steps**: (1) `systemctl start bridgex-backup.service`; (2) deploy the new tag; (3) check `/healthz`, the console Audit page and `journalctl -u bridgex`; (4) if wrong, `bridgex-rollback <previous tag>`, restoring the pre-deploy backup first if the schema changed.
+- **Unit hardening**: `deploy/systemd/bridgex.service` keeps `ProtectSystem=strict`; only the state directory is writable and `/opt/bridgex` is read-only. Expect `systemd-analyze security bridgex.service` to rate the unit "OK" (the reference host scores 1.1, lower is better). If a change worsens it, fix the cause instead of loosening a sandbox option. If you move `state.dir`, add `ReadWritePaths=<dir>` and nothing else.
+
+### Security notes
+
+- Keep the console on its own registrable domain behind TLS, set `audit_key_file` so a database writer cannot forge the audit chain, and ship the `audit_anchor` log lines off the host.
+- Client IPs are truncated by default (IPv4 /24, IPv6 /48); `ip_mode = "full"` stores them whole. `request_log.enabled = false` keeps rollups only.
+- The bearer-token admin API lives only on the loopback `admin_addr`, never on the proxied listener.
+- Secret files (OAuth secrets, hash file, audit key) must be 0600; the server refuses weaker modes.
+- The console is served with a strict CSP, a `no-store` shell and SHA-256 ETags on assets; there are no inline scripts and no third-party requests.
 
 ## Quick start
 
@@ -280,7 +358,9 @@ Hardening for the deploy chain:
   valid `bridgex-server.minisig` for it, else the deploy fails. If the file is absent, a loud warning is
   printed and the deploy proceeds unverified. The release workflow signs `bridgex-server` (when the
   `MINISIGN_SECRET_KEY` secret is set), so install the key (see Verifying releases).
-- Tests: `deploy/test-deploy.sh`.
+- With the console enabled the deploy takes a pre-deploy database backup and keeps it on rollback;
+  `deploy/bridgex-rollback <tag>` switches to an installed release (see the Admin console runbook).
+- Tests: `deploy/test-deploy.sh`, `deploy/test-backup.sh`, `deploy/test-unit-sync.sh`.
 
 ### Behind an nginx edge proxy
 
@@ -377,12 +457,13 @@ Control frames are a `u32` big-endian length plus JSON (max 64 KiB); everything 
 | `[state]` | unset (console off) | `dir` (SQLite at `<dir>/bridgex.db`), `event_queue` 8192, `writer_batch` 500, `writer_flush_ms` 1000, `audit_key_file` (unset: unkeyed audit hash chain plus a startup warning; set to a 0600 file of 32+ bytes to HMAC-SHA256 the chain; `audit_anchor` log lines ship the chain head) |
 | `[retention]` | see right | `request_log_days` 30, `request_log_max_rows` 5000000, `minute_rollup_days` 7, `hour_rollup_days` 400, `tunnel_history_days` 90 (audit log is never pruned automatically) |
 | `[request_log]` | `enabled = true` | `enabled` true (false keeps rollups only); `ip_mode` `"truncated"` (default: IPv4 /24, IPv6 /48 stored), `"full"` or `"none"` (no address stored); `log_paths` true (false stores only the first path segment, e.g. `/api/…`); `sample_rate` 1.0 (0.0-1.0, applies to request-log rows only, rollups are never sampled). Query strings, bodies, `Authorization` and `Cookie` are never stored |
-| `[admin]` | `enabled = false` | `host` (default `domain`), `admin_users` (GitHub logins), `github_client_id`, `github_client_secret_file` (second GitHub OAuth app, web login only), `github_oauth_base`, `google_client_id`, `google_client_secret_file`, `google_oauth_base` (`https://accounts.google.com`), `admin_emails` (Google accounts, lowercased), `local_login` false, `super_admin_password_hash_file` (argon2id PHC hash of the temporary super-admin password, mode 0600; sign in as `super`, the console forces a change first and the new hash lives in the database), `local_users` false (super admin may create users; needs `local_login`), `session_idle_mins` 30, `session_max_hours` 12, `login_per_min` 10 (per client IP, IPv6 by /64), `login_global_per_min` 60 (all IPs), `sse_max_clients` 32, `sse_tick_secs` 2, `dev_insecure_http` false (needs a loopback `http_addr` and empty `trusted_proxies`). OAuth/API base URLs must be `https://` unless the host is loopback. The GitHub client secret file must be 0600 or stricter (startup refuses otherwise). Startup warns when `host` equals `domain`; token-file ids must not contain `:`. Enabling needs `[state]` and at least one sign-in method: GitHub (`admin_users` + client id + secret file), Google (`admin_emails` + client id + secret file) or `local_login` (+ hash file); each group is all-or-none |
+| `[admin]` | `enabled = false` | `host` (default `domain`), `admin_users` (GitHub logins), `github_client_id`, `github_client_secret_file` (second GitHub OAuth app, web login only), `github_oauth_base`, `google_client_id`, `google_client_secret_file`, `google_oauth_base` (`https://accounts.google.com`), `admin_emails` (Google accounts, lowercased), `local_login` false, `super_admin_password_hash_file` (argon2id PHC hash of the temporary super-admin password, mode 0600; create it with `printf '%s\n' "$TEMP_PW" | bridgex-server hash-password > super_admin.phc && chmod 600 super_admin.phc`, the subcommand reads one line from stdin, refuses an empty one and uses the same Argon2id parameters as the console; sign in as `super`, the console forces a change first and the new hash lives in the database), `local_users` false (super admin may create users; needs `local_login`), `session_idle_mins` 30, `session_max_hours` 12, `login_per_min` 10 (per client IP, IPv6 by /64), `login_global_per_min` 60 (all IPs), `sse_max_clients` 32 (more streams get 503), `sse_tick_secs` 2, anomaly thresholds `anomaly_window_mins` 5, `anomaly_5xx_ratio` 0.25, `anomaly_min_requests` 50, `anomaly_traffic_factor` 5.0, `anomaly_auth_failures` 20, `anomaly_new_tunnels` 20, `dev_insecure_http` false (needs a loopback `http_addr` and empty `trusted_proxies`). OAuth/API base URLs must be `https://` unless the host is loopback. The GitHub client secret file must be 0600 or stricter (startup refuses otherwise). Startup warns when `host` equals `domain`; token-file ids must not contain `:`. Enabling needs `[state]` and at least one sign-in method: GitHub (`admin_users` + client id + secret file), Google (`admin_emails` + client id + secret file) or `local_login` (+ hash file); each group is all-or-none |
 | `[registration]` | `mode = "allow_list"` | `mode` `"allow_list"` (current behavior) or `"approval"` (needs `[state]` and `[github]`); `default_max_tunnels` (0 = `limits.tunnels_per_user`) |
 
-The admin console is planned in [ADMIN_PLAN.md](ADMIN_PLAN.md). These keys are accepted and
-validated today but nothing acts on them yet; with no `[state]` section the server behaves exactly
-as before, and old binaries ignore the new sections. `tokens.toml` entries may carry
+The admin console is described in [Admin console](#admin-console) and designed in
+[ADMIN_PLAN.md](ADMIN_PLAN.md). With no `[state]` section the server behaves exactly as before;
+old binaries ignore the new sections, but a database written by a newer binary is refused by an older one
+(see the downgrade policy). `tokens.toml` entries may carry
 `admin = true` (reserved for the loopback admin API; old binaries reject that key, so remove it
 before rolling back).
 
@@ -434,7 +515,7 @@ configuration check on one server, not a penetration test of it.
 | Scope | server, protocol, client, debug inspector, config, deploy and install scripts, Dockerfile, CI workflows, admin console design |
 | Result | 0 critical, 2 high, 12 medium, 16 low, 4 informational |
 | Fixed in code, with tests | both high findings (example token that worked as a login, root-run unsigned deploy), request-smuggling and forwarded-header spoofing, data-port and public connection exhaustion, IPv6 rate-limit bypass, subdomain takeover after a disconnect, debug-UI DNS rebinding, audit-log tampering (keyed hash chain with an anchor), unsafe config combinations, CI supply chain (actions pinned to commit SHAs, provenance attestation, optional minisign signing), hardened deploy, systemd and DNS hook scripts |
-| Fixed in the design, built with the console | server-side roles and permissions, local-login hashing and lockout, Google OIDC validation, console origin. GitHub, Google and local sign-in, sessions, CSRF and the permission checks are implemented and tested; local-user HTTP routes arrive with the API |
+| Fixed in the design, built with the console | server-side roles and permissions, local-login hashing and lockout, Google OIDC validation, console origin. GitHub, Google and local sign-in, sessions, CSRF and the permission checks are implemented and tested, and so is the console JSON API under `/admin/api` (tunnels with kick/pause/resume, users, tokens, local users, activity, audit, IP blocks, reserved names; statistics and the UI come later) |
 | Checked on a live host | the static x86_64 musl build (bundled SQLite) runs on the VPS; a staging instance on loopback ports passed tunnel, public HTTP, SQLite state, audit anchor, metrics and console-redirect/401 probes; `systemd-analyze verify` is clean and `systemd-analyze security` rates the unit 1.1 OK; `scripts/check-setup.sh` passes 10/10 (DNS, wildcard TLS, HTTPS redirect); the build then replaced the production binary with the other services untouched. One real issue found and fixed: a dev server opening ~100 parallel requests behind nginx hit the per-IP connection cap and got 429. An external `nmap` scan (ports 1-1024 plus the bridgex ranges) found only the expected bridgex ports: 4321 (TLS 1.3 only), the private data ports, and nginx 80/443 (TLS 1.2/1.3, grade A ciphers); `/metrics`, `/healthz` and the console path are not reachable from the internet; SSH is key-only |
 | Open | low-severity items listed in the report, and what still has not run end to end on a live host: the `bridgex-deploy` script, the release workflow and the Docker image |
 

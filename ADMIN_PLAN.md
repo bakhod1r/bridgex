@@ -1,6 +1,6 @@
 # bridgex admin console — implementation plan
 
-Status: plan, 2026-12-02. Owner decisions below are fixed; this file turns them into phases.
+Status: 2026-12-07. A0-A10 built (deviations and open items are noted per phase: abuse rules engine, role editing and the 4-stream SSE cap are not built). Owner decisions below are fixed; this file turns them into phases.
 Supersedes these ROADMAP.md verdicts: "SQLite / any database" (Not doing), "Reserved
 subdomains + usage in SQLite" (Rejected), "Admin web dashboard" (Not doing), and absorbs
 G-2.2 (reserved names, bans), G-2.3 (audit log, per-user usage) and G-4.5 (admin API).
@@ -390,8 +390,14 @@ ChainAuth[ ReloadableTokenAuth (tokens.toml), DbTokenAuth (api_tokens snapshot),
 - **Quotas.** `Registration` gains `limits: UserLimits { max_tunnels, max_conns_per_tunnel,
   reserved_only }`; `Registry::acquire_slot` uses the per-user value; `Tunnel.conn_limit` is
   sized `min(default, user value)`. `requests_per_min` → token bucket per tunnel on public HTTP
-  (429 + `Retry-After`), reusing `RateLimiter` keyed by tunnel. `bytes_per_day` is soft:
-  enforced by the rules engine (suspend) from rollups.
+  (429 + `Retry-After`), reusing `RateLimiter` keyed by tunnel. `bytes_per_day` (A7, built):
+  a per-user counter of bytes in both directions per UTC day, charged from the data path about
+  every second while a splice runs (the splice is closed once the budget is crossed) and the
+  remainder when it ends, and restored from today's `usage_minute` rows (and today's
+  `quota.exceeded` audit rows, so a restart does not audit twice) at startup. Over budget, public HTTP gets 429 with
+  `Retry-After` until UTC midnight, TCP connections are dropped and new tunnels are refused at
+  sign-in; one `quota.exceeded` audit row (actor `system`) per user per day. `0` or unset =
+  unlimited; changing the limit applies at once.
 - **Reserved names.** `Registry` gets `reserved: Arc<RwLock<Arc<HashMap<String, UserKey>>>>`.
   A subdomain reserved by another user → `RegistryError::HostTaken` with message `"reserved"`;
   random names skip reserved ones; `reserved_only` users may only claim their own names.
@@ -461,6 +467,9 @@ Cross-Origin-Opener-Policy: same-origin
 Cross-Origin-Resource-Policy: same-origin
 Cache-Control: no-store            (API, HTML); assets: public, max-age=31536000, immutable (hashed names)
 ```
+`form-action` is `'self'` plus only the OAuth origins that are configured: `https://github.com` when GitHub
+sign-in is configured, `https://accounts.google.com` when Google is (or the configured `*_oauth_base` origin, https
+or loopback http). A local-login-only console gets `form-action 'self'`.
 No inline scripts or styles anywhere (no `style=""` attributes; dynamic chart geometry uses SVG
 attributes, which CSP does not restrict). API never reflects input into HTML.
 
@@ -498,14 +507,14 @@ route table in `admin_web/api.rs`. Missing permission gives `403 {"error":{"code
 | `GET /session` | any valid session |
 | `GET /stats/*`, `GET /anomalies`, `GET /system` | `view_dashboard` |
 | `GET /tunnels`, `GET /tunnels/history` | `view_tunnels` |
-| `GET /requests` | `view_activity` |
+| `GET /activity` | `view_activity` |
 | `GET /stream` | per topic: `stats`=`view_dashboard`, `tunnels`=`view_tunnels`, `activity`=`view_activity` (unauthorised topic dropped or 403) |
-| `DELETE /tunnels/{id}` | `kick` |
-| live pause / resume (`POST /live/pause`, `POST /live/resume`) | `pause` (admin only by default) |
-| `GET /users`, `GET /users/{id}`, `GET /users/{id}/tokens`, `GET /roles` | `manage_users` |
-| `POST /users`, `PATCH /users/{id}`, `POST /users/{id}/approve\|reject\|block\|unblock`, `POST\|DELETE /users/{id}/tokens*`, `PUT /roles/{role}`, `POST /users/{id}/password-reset` | `manage_users` |
-| `GET /audit` | `view_audit` |
-| `GET\|POST\|DELETE /reserved`, `/ip-blocks`, `/rules`, `PATCH /rules/{id}`, setup and sign-in settings | `manage_setup` |
+| `POST /tunnels/{host}/kick` | `kick` |
+| `POST /tunnels/{host}/pause`, `POST /tunnels/{host}/resume` | `pause` (admin only, always) |
+| `GET /users`, `GET /users/{id}`, `GET /roles` | `manage_users` |
+| `POST /users` (and `disable`/`enable`/`reset-password` of local users: the `local:super` session only, others get 403 `protected`), `PATCH /users/{id}`, `POST /users/{id}/approve\|reject\|reconsider\|block\|unblock\|disable\|enable\|reset-password`, `POST\|DELETE /users/{id}/tokens*`, `PUT /roles/{role}` | `manage_users` |
+| `GET /audit`, `GET /audit/verify` | `view_audit` |
+| `GET\|POST\|DELETE /reserved-names`, `/ipblocks`, `/rules`, `PATCH /rules/{id}`, setup and sign-in settings | `manage_setup` |
 
 ### 7b. Local login (M10)
 
@@ -570,55 +579,103 @@ domain to the Public Suffix List.
 
 ## 8. API (`/admin/api`, JSON, session required)
 
-Errors: `{ "error": { "code": "not_found|forbidden|csrf|validation|rate_limited|conflict|internal", "message": "..." } }`.
-Lists: keyset pagination `?limit=50&before=<id>` → `{ items, next_before }`. Limits clamp to 500.
-Every mutating endpoint writes one `audit_log` row in the same transaction as the change.
+Implemented in A6 (`admin_web/api.rs`). Order of checks for every call: valid session (401) ->
+CSRF token and `Origin` on every non-GET (403 `csrf`) -> password-change gate -> permission from the
+route table (403 `forbidden`; unlisted routes are `forbidden` too) -> body (413 over 4 KiB, 415 for
+a non-JSON `Content-Type`, 400 `bad_request` for malformed JSON or unknown fields) -> validation
+(400 `validation`) -> work. Every response is `Cache-Control: no-store` plus the section 7 security
+headers; a handler is cut off after 15 s.
 
-| Method + path | Purpose |
-|---|---|
-| `GET /session` | `{ identity, role, permissions, must_change, csrf_token, expires_at, server: { version, domain } }`; 401 when none |
-| `POST /admin/auth/logout` | end session (CSRF) |
-| `GET /tunnels` | live, from Registry: id, user_key, hostname, protocol, public_port, opened_at, control_ip, conns_active, conns_total, bytes_in/out |
-| `DELETE /tunnels/{id}` | kick; body `{ reason }`; 404 unknown |
-| `GET /tunnels/history?user=&before=` | `tunnel_sessions` |
-| `GET /users?status=pending\|active\|blocked\|suspended&q=&before=` | list with counts per status |
-| `GET /users/{id}` | user + quotas + reserved names + tokens (metadata) + live tunnels + 24 h usage |
-| `POST /users/{id}/approve` | body quotas; pending → active |
-| `POST /users/{id}/reject` | pending → rejected |
-| `POST /users/{id}/block` | body `{ reason, kick: true }`; kicks tunnels |
-| `POST /users/{id}/unblock` | → active (also clears suspension) |
-| `PATCH /users/{id}` | quotas, note, reserved_only, role (§7a) |
-| `POST /users` | pre-create a user (`provider`, `subject`) as active (invite without waiting) |
-| `GET /users/{id}/tokens` | metadata only |
-| `POST /users/{id}/tokens` | body `{ label }` → `{ id, token }` once; token = `bx_` + base64url(32 B) |
-| `DELETE /users/{id}/tokens/{tid}` | revoke (sets `revoked_at`; snapshot updated; live tunnels of that token are not kicked unless `?kick=1`) |
-| `GET /reserved` / `POST /reserved` / `DELETE /reserved/{name}` | reserved subdomains |
-| `GET /requests?from=&to=&user=&tunnel=&ip=&status=2xx\|404\|5xx&method=&before=` | activity feed |
-| `GET /stats/summary?range=15m\|1h\|24h\|7d\|30d&user=&tunnel=` | KPIs + previous-period deltas + 60-pt sparklines |
-| `GET /stats/timeseries?range=&metric=requests\|bytes&user=&tunnel=` | buckets (minute for ≤24 h, hour otherwise) |
-| `GET /stats/status?range=` | 2xx/3xx/4xx/5xx/none per bucket |
-| `GET /stats/latency?range=` | p50/p95/p99 per bucket from merged histograms |
-| `GET /stats/top?range=&by=user\|tunnel&metric=requests\|bytes\|errors&limit=10` | |
-| `GET /anomalies?range=` | detected spikes (§10) |
-| `GET /stream?topics=stats,activity,tunnels` | SSE (§9a) |
-| `GET /audit?actor=&action=&before=` | audit log + `chain_ok` flag for the page |
-| `GET /ip-blocks` / `POST /ip-blocks` / `DELETE /ip-blocks/{id}` | abuse: IP/CIDR blocks |
-| `GET /rules` / `POST /rules` / `PATCH /rules/{id}` / `DELETE /rules/{id}` | auto-suspend rules |
-| `GET /system` | version, uptime, db size, queue depth/capacity, events dropped, retention config, writer lag |
+Errors: `{ "error": { "code": "...", "message": "..." } }`, codes `unauthorized` (401), `forbidden`,
+`csrf`, `protected` (403: self / role above yours), `local_users_disabled` (403), `password_change_required`
+(403), `not_found` (404), `conflict` (409), `last_admin` (409), `validation`, `weak_password`,
+`bad_request` (400), `unsupported_media_type` (415), `timeout` (503), `internal` (500).
+
+Lists: keyset pagination, newest first: `?limit=50` (1..=200) `&cursor=<opaque>` ->
+`{ "items": [...], "next_cursor": string|null }`. A cursor is HMAC-signed with a per-process key and
+bound to its endpoint and filters; an edited, foreign or pre-restart cursor is 400. Unknown or
+repeated query parameters are 400.
+
+| Method + path | Permission | Purpose |
+|---|---|---|
+| `GET /session` | any | `{ identity, role, permissions, must_change, csrf_token, expires_at, server }` |
+| `POST /logout` | any | end the session |
+| `GET /tunnels` | `view_tunnels` | live: `id, host, owner, protocol, public_port, since, conns, bytes_in, bytes_out, paused, paused_until` |
+| `POST /tunnels/{host}/kick` | `kick` | body `{reason?}`; `{host}` is a hostname or a tunnel id (TCP tunnels share the apex hostname); audit `tunnel.kick`; the client receives the reason, history shows `kicked` |
+| `POST /tunnels/{host}/pause` | `pause` | body exactly one of `{duration_secs}` (1..=604800) or `{until}` (unix ms, within 7 days); new public connections get 503 + `Retry-After` (TCP: dropped); lifts itself; audit `tunnel.pause`; not persisted across restarts |
+| `POST /tunnels/{host}/resume` | `pause` | 409 when not paused; audit `tunnel.resume` |
+| `GET /users?status=&q=&limit=&cursor=` | `manage_users` | `q` matches key, display name or email (literal substring) |
+| `GET /users/{id}` | `manage_users` | user, limits, token metadata (never a hash), reserved names, live tunnels, local credential flags |
+| `POST /users/{id}/approve\|reject\|reconsider\|block\|unblock` | `manage_users` | `reject` and `block` take `{reason?}` (<= 200 chars); `block` also ends the user's live tunnels (`kicked_tunnels`) |
+| `PATCH /users/{id}` | `manage_users` | `{role?, limits?}`; `limits` merges into the current set (absent field = unchanged, `null` = unlimited / server default; `reserved_only` is an optional bool): `max_tunnels` 0..=100000, `max_conns_per_tunnel` 0..=1000000, `requests_per_min` 0..=100000000, `bytes_per_day` 0..=2^50, `reserved_only` bool |
+| `POST /users/{id}/tokens` | `manage_users` | `{label}` -> 201 `{id, label, prefix, token}`; the only place the plaintext ever appears |
+| `DELETE /users/{id}/tokens/{tid}` | `manage_users` | revoke; 404 unless it is that user's live token |
+| `POST /users` | `manage_users` | needs `admin.local_users`: `{username, password, role?}` creates a local console user (must change the password at first sign-in) and its registry row |
+| `POST /users/{id}/disable\|enable` | `manage_users` | local users; disabling ends their sessions |
+| `POST /users/{id}/reset-password` | `manage_users` | local users; `{password}` (>= 12 chars) becomes a temporary password, forces a change, ends their sessions |
+| `GET /activity?host=&user=&status=&since=&limit=&cursor=` | `view_activity` | `request_log` rows (client IP as stored, truncated per `request_log.ip_mode`); `status` is `200` or a class `5xx`; `since` unix ms |
+| `GET /audit?limit=&cursor=` | `view_audit` | audit rows (no hash columns) |
+| `GET /audit/verify` | `view_audit` | `{ ok, rows, first_bad }` |
+| `GET /ipblocks`, `POST /ipblocks`, `DELETE /ipblocks/{id}` | `manage_setup` | `{cidr, scope?: public\|control\|all, reason?, expires_at?}` |
+| `GET /reserved-names`, `POST /reserved-names`, `DELETE /reserved-names/{name}` | `manage_setup` | `{name, user_id}` |
+
+Account protections (checked server-side for every user-targeted action): you cannot change, block,
+disable or reset your own account; you cannot act on an account whose role is above yours or grant
+a role above yours (`protected`); an action that would remove the last admin who can still sign in
+is refused (`last_admin`).
+
+Every mutation writes its audit row in the same transaction as the change (store functions in
+`store/users.rs`, `store/local.rs`); kick, pause and resume change in-memory state, so their audit
+row is written first and the action happens only if it was stored. Account actions audit with
+actor `admin:<identity>`.
+
+Added in A7 (`admin_web/api/stats.rs`, `admin_web/sse.rs`, `store/stats.rs`; all GET, no-store):
+
+| Method + path | Permission | Purpose |
+|---|---|---|
+| `GET /stats/overview?range=1h\|24h\|7d\|30d` | `view_dashboard` | default `24h`; `totals` (requests, bytes, status classes, `error_rate` = 5xx / requests or null), `previous` (the period before, same shape), `active_users`, `latency_ms` (p50/p95/p99 as the upper bound of the histogram bucket, null when empty), `series` (1h: 60 x 1 min, 24h: 96 x 15 min from minute rollups; 7d: 168 x 1 h, 30d: 120 x 6 h from hour rollups; each point has status classes and latency percentiles), `top_users` and `top_tunnels` (10 by requests), `top_paths` (10, from `request_log`, only for 1h/24h and only when `request_log.enabled` and `log_paths`; else null), `live` (tunnels, paused, users). The database part is cached 5 s per range |
+| `GET /tunnels/history?user=&host=&limit=&cursor=` | `view_tunnels` | closed tunnels, newest opened first (keyset on the row id): `id, owner, host, protocol, opened_at, closed_at, duration_ms, close_reason, conns, bytes_in, bytes_out`; no addresses |
+| `GET /system` | `view_dashboard` | `version`, `uptime_secs`, `db` (size, WAL size, user count), `events` (queue depth/capacity, `dropped_total` = `bridgex_console_events_dropped_total`), `retention` (config), `last_rollup_at`, `last_retention_at`, `audit` (rows, last id, anchor id, `anchor_current`, `keyed`; no hashes), `live` (tunnels, stream clients). No paths or secrets |
+| `GET /anomalies` | `view_dashboard` | `items: [{kind, severity, key, message, evidence}]` plus the active `thresholds`. Detectors: `error_spike` (5xx share of the window >= `anomaly_5xx_ratio` with >= `anomaly_min_requests`; critical from 50%), `traffic_spike` (window requests >= `anomaly_traffic_factor` x the average window of the previous hour, same volume floor; critical at twice that), `auth_failures` (`login_denied`/`login_failed` audit rows per stored address prefix in 10 min), `tunnel_churn` (tunnels one user opened in 10 min). Cached 5 s |
+| `GET /roles` | `manage_users` | permission list, `admin_only` (`pause`), per role its permissions, `editable` and identity count |
+| `GET /rules` | `manage_setup` | `registration`, `limits`, per-user quota overrides (up to 1000), `quota_notes` and the stored `abuse_rules` rows; `abuse_engine` is `not_running` |
+| `GET /stream` | any session; per topic | see 9a |
+
+`/stats/summary|timeseries|status|latency|top` from the first draft were folded into
+`/stats/overview` and are no longer routes. Writes to `/rules` and `/roles` still answer 501.
+
+Not built yet (later phases): the rules engine (`abuse.rs`) and rule writes, `PUT /roles/{role}`
+beyond what exists, creating non-local users (`provider`, `subject`), the fallback bearer API on
+`admin_addr` and the `admin` CLI subcommands.
 
 ### 9a. SSE design
 
-- `GET /admin/api/stream`: `Content-Type: text/event-stream`, `Cache-Control: no-store`,
-  `X-Accel-Buffering: no` (nginx honors it per response, so the nginx config stays unchanged),
-  `Connection: keep-alive`.
-- Events: `event: stats` (every `admin.sse_tick_secs`, default 2 s: aggregated `LiveTick`s),
-  `event: request` (activity summaries, server-side capped at 20/s per subscriber, excess
-  folded into `{"dropped":N}`), `event: tunnel` (opened/closed/kicked), `event: resync`
-  (subscriber lagged on the broadcast: client refetches snapshots). Comment `: ping` every 15 s
-  (keeps nginx `proxy_read_timeout` 60 s happy). `retry: 3000`.
-- No `Last-Event-ID` replay: on (re)connect the SPA fetches REST snapshots, then applies deltas.
-- Limits: 4 streams per session, `admin.sse_max_clients` (32) global → 429. Stream ends when
-  the session expires/logs out (checked each tick) or on shutdown.
+Built in A7 (`admin_web/sse.rs`, tests in `tests/admin_stats.rs`).
+
+- `GET /admin/api/stream[?topics=stats,tunnels,activity]`: `Content-Type: text/event-stream`,
+  `Cache-Control: no-store`, `X-Accel-Buffering: no`, `Connection: keep-alive`, plus the
+  section 7 security headers (CSP). Topics map to permissions: `stats` = `view_dashboard`,
+  `tunnels` = `view_tunnels`, `activity` = `view_activity`. Without `topics` the stream carries
+  every topic the session may see; asking for a topic the role lacks is 403, an unknown topic or
+  parameter 400, no session 401.
+- Events: `hello` (topics, tick), `stats` (every `admin.sse_tick_secs`: live tunnels, paused,
+  conns, bytes, dropped events, queue depth; from memory, no query), `tunnel` (`opened`,
+  `closed`, `kicked`, `paused`, `resumed`; a pause that runs out produces `resumed` with detail
+  `expired`), `request` (activity summaries from the writer's batches: user, host, method, path,
+  status, duration; no address; capped at 20/s per client, the rest folded into
+  `{"dropped":N}`), `anomaly` (each finding once while it persists), `resync` (the client
+  lagged on a broadcast: refetch snapshots), `bye` (`session` or `shutdown`, then the stream
+  ends). `: ping` comment every 15 s, `retry: 3000`. No `Last-Event-ID` replay.
+- Every tick re-validates the session without extending its idle timer (a stream alone does not
+  keep a session alive) and recomputes the permitted topics from the current role map: a logout,
+  expiry, removed identity or lost permission ends the stream within one tick; events of a topic
+  that is no longer permitted are never rendered.
+- Backpressure: events go through a 64-slot channel into the response body; a client that does
+  not drain it is closed and `bridgex_console_events_dropped_total` is incremented. Nothing is
+  buffered without bound.
+- Limits: `admin.sse_max_clients` (32) open streams in total, more get 503 `too_many_streams`
+  with `Retry-After: 5`. (The planned 4 streams per session cap is not built.)
+- Shutdown cancels every stream task first, so a graceful stop never waits for a stream.
 - Payloads are the same metadata as the REST feed; never more.
 
 ## 9. SPA structure and build
@@ -1026,6 +1083,8 @@ and with the DB directory made unwritable (writer errors logged, auth unaffected
 `registration.mode = "allow_list"` reproduces today's behavior (existing `github_auth.rs` green).
 
 ### A6 — Admin JSON API + fallback admin
+Status: the JSON API half is DONE (section 8, `tests/admin_api.rs`); the fallback bearer API on
+`admin_addr`, the `admin` subcommands, `/roles`, `/rules` and pre-creating non-local users remain.
 Tasks: every endpoint in §8 except `/stats/*`, `/anomalies`, `/stream`; JSON error shape,
 pagination, body limits, `deny_unknown_fields` on request DTOs, audit row per mutation in the
 same transaction; fallback bearer API on `admin_addr` (§7) and `bridgex-server admin ...`
@@ -1035,7 +1094,13 @@ mutating routes asserts exactly one new audit row each; token plaintext only in 
 response (search all other responses and DB).
 
 ### A7 — Statistics API, SSE, anomalies, rules engine
-Tasks: `/stats/*` queries over rollups (minute ≤ 24 h, hour beyond; previous-period deltas;
+Status: DONE except the rules engine (`abuse.rs`, rule writes, rule actions) and the 4-per-session
+stream cap. Built: `/stats/overview`, `/tunnels/history`, `/system`, `/anomalies`, `/roles`,
+`/rules` (read-only), `/stream`, the `bytes_per_day` budget, the pause-expiry audit row
+(`tunnel.resume`, actor `system`, `reason: pause_expired`), migration not needed (rollups
+already hold the 24-bucket latency histogram). Tests: `tests/admin_stats.rs`, unit tests in
+`gate.rs` and `admin_web/sse.rs`.
+Original tasks: `/stats/*` queries over rollups (minute ≤ 24 h, hour beyond; previous-period deltas;
 sparkline 60 pts; histogram merge → p50/p95/p99), top users/tunnels, anomalies (§10), SSE
 endpoint (§9a), `abuse.rs` rules engine with actions, `/rules` + `/system` endpoints.
 Acceptance: seeded-rollup tests for each stats endpoint (known answers, empty range, single
@@ -1044,6 +1109,14 @@ user suspended + tunnels kicked + audit `system:rule:<name>`; suspension expires
 does nothing; `block_ip` rule adds expiring block that is enforced.
 
 ### A8 — SPA shell and operational pages
+**Built (differs from the text below):** dependency-free vanilla ES modules (no Preact/htm, no fonts, no vendor dir),
+hash routing (`/admin/users/42` is rewritten to `/admin/#/users/42`), `theme.js` classic script for the
+pre-paint theme, `styles/app.css` (mock colours; `tokens.css` is still embedded but not linked).
+Assets carry a SHA-256 `ETag` (304 on `If-None-Match`) and `no-cache` (names are not hashed); the shell is `no-store`;
+any other `GET /admin/...` path outside `api/`, `auth/`, `assets/` serves the shell. New public
+`GET /admin/auth/methods` returns `{github, google, local}`. Tests: `tests/admin_ui.rs`. Pages: Overview (with
+anomalies), Tunnels, Activity, Users (+detail dialog), Roles (read-only), Setup (IP blocks, reserved names, rules, system), Audit.
+Not built: separate Statistics page and zoom (A9), rule/role editing, fonts, icons sprite file.
 Tasks: §9 structure, vendored Preact/htm (pinned, license files), fonts (latin subset woff2, OFL),
 Lucide sprite, tokens.css, layout/nav, login page (button → `/admin/auth/github/start`),
 session bootstrap, api/sse modules, components, pages Tunnels, Users (+ detail, approve dialog,
@@ -1059,6 +1132,9 @@ Acceptance:
   MASTER.md pre-delivery checklist.
 
 ### A9 — Statistics page, accessibility, Playwright smoke
+**Status: DONE with deviations.** Playwright lives in `e2e/` (not `e2e/admin/`): auth, pages, tunnels, users, axe a11y
+and responsive specs, run by the `e2e` CI job. There is no separate Statistics page or zoom (statistics are on Overview)
+and no `e2e-test-login` cargo feature; deferred to a later phase together with the rules engine.
 Tasks: Statistics page per `pages/statistics.md` (charts as Preact SVG components, Canvas path
 for >1000 pts with downsampling, live mode via SSE with 300 s buffer and Pause, reduced-motion,
 "Show data" tables, text summaries, keyboard focus values, +/- zoom and Reset), `e2e/admin/`
@@ -1070,6 +1146,14 @@ serious/critical on all pages; contrast script passes for both themes; release b
 404).
 
 ### A10 — Deploy, docs, backup, rollback rehearsal
+**Status: DONE (repo artifacts), 2026-12-07; the production rehearsal is still manual.** Built: `bridgex-server backup <file>` and
+`restore-check <file>` (top-level subcommands, not `db backup|check`; `src/store/backup.rs`: `VACUUM INTO` snapshot, 0600,
+no overwrite, integrity_check, schema version, audit chain + anchor), the existing pre-migration `bridgex.db.pre-v<N>.bak` and
+newer-schema refusal (tested), `deploy/bridgex-backup` + `bridgex-backup.{service,timer}` (daily, keep 14), pre-deploy backup
+and symlink rollback in `deploy/bridgex-deploy`, `deploy/bridgex-rollback <tag>`, harnesses `deploy/test-deploy.sh` and
+`deploy/test-backup.sh`, `StateDirectory=bridgex` + `StateDirectoryMode=0700` in the unit, README "Admin console" runbook,
+completed `config/server.example.toml`, a `deploy-scripts` CI job. Not built: `prune-audit`, `docs/admin.html`,
+`docs/privacy.html`, lychee link check, CHANGELOG, compose volume changes, `systemd-analyze verify` as a hard CI gate.
 Tasks: systemd unit (§15), `install-server.sh` and `deploy/bridgex-deploy` (db check + backup),
 docker compose volume, `config/server.example.toml` + `server.docker.toml` commented blocks,
 `bridgex-server db backup|check|prune-audit` subcommands, README (config table rows for every new

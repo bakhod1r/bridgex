@@ -40,9 +40,12 @@ fn cfg(
     }
 }
 
-async fn free_addr() -> SocketAddr {
-    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    l.local_addr().unwrap()
+/// A loopback address where connecting is refused immediately. Port 1 is privileged, so the OS never
+/// hands it out as an ephemeral port. The earlier bind-then-drop trick let a parallel test in this
+/// process (or another process) re-bind the "dead" port, turning the expected 502 into a 200 now
+/// and then. (A bound-but-not-listening socket is no substitute: macOS leaves the SYN hanging.)
+fn refused_addr() -> SocketAddr {
+    "127.0.0.1:1".parse().unwrap()
 }
 
 #[tokio::test]
@@ -80,7 +83,7 @@ async fn single_and_concurrent_requests() {
 #[tokio::test]
 async fn local_service_down_gives_fast_502() {
     let srv = spawn_server(|_| {}).await;
-    let dead = free_addr().await; // bound then dropped: nothing listens
+    let dead = refused_addr();
     let shutdown = CancellationToken::new();
     let mut client = bridgex_client::spawn(
         cfg(srv.control, TOKEN, Some("down"), dead),

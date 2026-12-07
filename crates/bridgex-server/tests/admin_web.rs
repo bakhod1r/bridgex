@@ -57,7 +57,6 @@ async fn console_serves_shell_with_exact_security_headers_behind_https_proxy() {
     assert_eq!(header(&r, "cache-control"), Some("no-store"));
     assert!(header(&r, "strict-transport-security").is_some());
     assert!(r.contains("bridgex console"));
-    assert!(!r.to_lowercase().contains("<script"));
 
     let css = raw_request(
         s.http,

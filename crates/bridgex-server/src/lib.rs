@@ -6,6 +6,7 @@ mod admin_web;
 pub mod auth;
 pub mod cidr;
 pub mod config;
+mod console;
 mod control;
 mod data;
 pub mod gate;
@@ -34,6 +35,7 @@ use tokio_rustls::TlsAcceptor;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
+pub use admin_web::local::{hash_password, verify_phc, MAX_PASSWORD_BYTES};
 pub use admin_web::perm::Role;
 pub use auth::{
     Authenticator, ChainAuth, GithubAuth, GithubOptions, ReloadableTokenAuth, TokenFileAuth,
@@ -90,6 +92,8 @@ pub(crate) struct Shared {
     pub admin_auth: Option<Arc<admin_web::auth::AdminAuth>>,
     /// Registration gate, quotas, IP blocks and admin mutations; `None` without `[state]`.
     pub access: Option<Arc<gate::Access>>,
+    /// Live-stream fan-out and process start time.
+    pub console: console::Console,
 }
 
 /// A started server with its bound addresses.
@@ -191,6 +195,7 @@ pub async fn start_with_clock(
     // nothing half-started (the listeners above are plain sockets dropped on error).
     let mut admin_auth = None;
     let mut access_parts = None;
+    let mut live = None;
     let (state, events) = match &cfg.state {
         Some(st) => {
             let (dir, st2) = (st.dir.clone(), st.clone());
@@ -217,6 +222,7 @@ pub async fn start_with_clock(
                 metrics.events_dropped(),
                 store::writer::system_clock(),
             )?;
+            live = Some(writer.live_sender());
             (Some(StateRuntime { store, writer }), Some(sink))
         }
         None => (None, None),
@@ -277,6 +283,7 @@ pub async fn start_with_clock(
         events,
         admin_auth,
         access,
+        console: console::Console::new(live),
     });
     if let (Some(reloader), secs @ 1..) = (&sh.tls_reloader, sh.cfg.tls_reload_secs) {
         let (reloader, stop) = (reloader.clone(), sh.shutdown.clone());
@@ -295,6 +302,7 @@ pub async fn start_with_clock(
         ));
     }
     sh.tracker.spawn(sweep_limiter(Arc::clone(&sh)));
+    sh.tracker.spawn(sweep_pauses(Arc::clone(&sh)));
     sh.tracker.spawn(control_accept(control, Arc::clone(&sh)));
     sh.tracker
         .spawn(public_http::accept_loop(http, Arc::clone(&sh), None));
@@ -357,6 +365,46 @@ async fn sweep_limiter(sh: Arc<Shared>) {
                 sh.control_limiter.sweep();
                 if let Some(a) = &sh.admin_auth {
                     a.sweep();
+                }
+            }
+        }
+    }
+}
+
+/// Notices pauses that ran out (they lift lazily on the data path) and records each one
+/// exactly once: the compare-exchange lets one sweep win per pause.
+async fn sweep_pauses(sh: Arc<Shared>) {
+    let mut tick = tokio::time::interval(Duration::from_millis(500));
+    loop {
+        tokio::select! {
+            () = sh.shutdown.cancelled() => return,
+            _ = tick.tick() => {
+                let now = tunnel::unix_ms();
+                for t in sh.registry.list() {
+                    let until = t.paused_until.load(std::sync::atomic::Ordering::SeqCst);
+                    if until == 0 || until > now {
+                        continue;
+                    }
+                    if t.paused_until
+                        .compare_exchange(until, 0, std::sync::atomic::Ordering::SeqCst, std::sync::atomic::Ordering::SeqCst)
+                        .is_err()
+                    {
+                        continue;
+                    }
+                    sh.console.tunnel("resumed", &t, "expired".to_owned());
+                    if let Some(ev) = &sh.events {
+                        ev.emit(store::writer::Event::Audit {
+                            ts: now,
+                            action: "tunnel.resume",
+                            target: format!("tunnel:{}", t.hostname),
+                            details: serde_json::json!({
+                                "tunnel_id": t.id,
+                                "owner": t.user.as_str(),
+                                "reason": "pause_expired",
+                                "until": until,
+                            }),
+                        });
+                    }
                 }
             }
         }

@@ -491,6 +491,7 @@ impl Registry {
                     .filter(|n| *n > 0)
                     .map(crate::ratelimit::RequestBucket::new),
                 kick_reason: std::sync::OnceLock::new(),
+                paused_until: std::sync::atomic::AtomicI64::new(0),
             });
             if !is_tcp {
                 if self.held_for_other(&hostname, &req.user) {

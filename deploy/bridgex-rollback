@@ -1,0 +1,53 @@
+#!/bin/bash
+# Installed at /usr/local/sbin/bridgex-rollback (root). Usage: bridgex-rollback <tag>
+# Switches /opt/bridgex/bin/bridgex-server to an already installed release
+# (/opt/bridgex/releases/<tag>/bridgex-server), restarts the unit and health-checks. If the
+# release does not become healthy the previous symlink is restored. The database is never touched:
+# an older binary refuses a database whose schema is newer than it knows (clear error in the
+# journal); in that case restore a backup first (README, "Backup, restore, rollback").
+# Exit codes: 2 bad tag, 3 release missing/not runnable, 1 unhealthy (previous release restored).
+set -euo pipefail
+tag="${1:-}"
+[[ "$tag" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9.]+)?$ ]] || { echo "invalid tag" >&2; exit 2; }
+
+BASE=/opt/bridgex
+TRIES=30
+if [ "${BRIDGEX_DEPLOY_TEST:-}" = 1 ] && [ -n "${BRIDGEX_DEPLOY_BASE:-}" ]; then
+  BASE="$BRIDGEX_DEPLOY_BASE"
+  TRIES="${BRIDGEX_DEPLOY_HEALTH_TRIES:-30}"
+fi
+REL="$BASE/releases/$tag"
+LINK="$BASE/bin/bridgex-server"
+BIN=bridgex-server
+
+[ -d "$REL" ] && [ ! -L "$REL" ] && [ -f "$REL/$BIN" ] && [ -x "$REL/$BIN" ] \
+  || { echo "release $tag is not installed under $BASE/releases" >&2; exit 3; }
+runuser -u bridgex -- "$REL/$BIN" --help >/dev/null 2>&1 || { echo "binary does not run" >&2; exit 3; }
+
+prev=""
+[ -L "$LINK" ] && prev="$(readlink "$LINK")"
+if [ "$prev" = "$REL/$BIN" ]; then
+  echo "release $tag is already active"
+  exit 0
+fi
+ln -sfn "$REL/$BIN" "$LINK"
+systemctl restart bridgex
+
+healthy() {
+  for _ in $(seq 1 "$TRIES"); do
+    [ "$(curl -s -m2 http://127.0.0.1:9090/healthz || true)" = ok ] && return 0
+    sleep 1
+  done
+  return 1
+}
+if healthy; then
+  echo "rolled back to $tag"
+else
+  echo "health check failed after switching to $tag, restoring previous release" >&2
+  journalctl -u bridgex -n 30 --no-pager >&2 || true
+  if [ -n "$prev" ]; then
+    ln -sfn "$prev" "$LINK"
+    systemctl restart bridgex
+  fi
+  exit 1
+fi

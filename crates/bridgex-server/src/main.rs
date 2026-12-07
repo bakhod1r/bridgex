@@ -78,8 +78,135 @@ async fn run(args: Args, shutdown: CancellationToken) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// `bridgex-server hash-password`: read one line from `input` and write its argon2id PHC hash
+/// (the format `admin.super_admin_password_hash_file` expects) to `out`.
+fn hash_password_cmd(
+    input: &mut impl std::io::BufRead,
+    out: &mut impl std::io::Write,
+) -> anyhow::Result<()> {
+    let mut line = String::new();
+    input.read_line(&mut line).context("reading password")?;
+    let pw = line.strip_suffix('\n').unwrap_or(&line);
+    let pw = pw.strip_suffix('\r').unwrap_or(pw);
+    anyhow::ensure!(!pw.is_empty(), "refusing an empty password");
+    anyhow::ensure!(
+        pw.len() <= bridgex_server::MAX_PASSWORD_BYTES,
+        "password longer than {} bytes",
+        bridgex_server::MAX_PASSWORD_BYTES
+    );
+    let phc = bridgex_server::hash_password(pw).map_err(|e| anyhow::anyhow!(e))?;
+    writeln!(out, "{phc}").context("writing hash")?;
+    Ok(())
+}
+
+const DB_USAGE: &str = "usage:\n  bridgex-server backup <dest-file> [--config <server.toml> | --state-dir <dir>] [--audit-key-file <file>]\n  bridgex-server restore-check <file> [--config <server.toml>] [--audit-key-file <file>]";
+
+/// Parsed `backup` / `restore-check` options.
+struct DbOpts {
+    file: PathBuf,
+    config: Option<PathBuf>,
+    state_dir: Option<PathBuf>,
+    key_file: Option<PathBuf>,
+}
+
+fn parse_db_opts(args: &[String]) -> anyhow::Result<DbOpts> {
+    let mut file = None;
+    let (mut config, mut state_dir, mut key_file) = (None, None, None);
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        let mut val = |name: &str| -> anyhow::Result<PathBuf> {
+            it.next()
+                .map(PathBuf::from)
+                .with_context(|| format!("{name} needs a value\n{DB_USAGE}"))
+        };
+        match a.as_str() {
+            "--config" => config = Some(val("--config")?),
+            "--state-dir" => state_dir = Some(val("--state-dir")?),
+            "--audit-key-file" => key_file = Some(val("--audit-key-file")?),
+            f if f.starts_with("--") => anyhow::bail!("unknown option {f}\n{DB_USAGE}"),
+            f => {
+                anyhow::ensure!(file.is_none(), "unexpected argument {f}\n{DB_USAGE}");
+                file = Some(PathBuf::from(f));
+            }
+        }
+    }
+    Ok(DbOpts {
+        file: file.with_context(|| format!("missing file argument\n{DB_USAGE}"))?,
+        config: config.or_else(|| std::env::var_os("BRIDGEX_CONFIG").map(PathBuf::from)),
+        state_dir,
+        key_file,
+    })
+}
+
+/// Audit key from `--audit-key-file`, else from the config's `state.audit_key_file`.
+fn db_key(
+    o: &DbOpts,
+    cfg: Option<&bridgex_server::Config>,
+) -> anyhow::Result<Option<bridgex_server::store::audit::AuditKey>> {
+    use bridgex_server::store::audit::AuditKey;
+    let path = o
+        .key_file
+        .clone()
+        .or_else(|| cfg.and_then(|c| c.state.as_ref()?.audit_key_file.clone()));
+    path.map(|p| AuditKey::load(&p).map_err(Into::into))
+        .transpose()
+}
+
+fn describe(r: &bridgex_server::store::backup::DbReport) -> String {
+    format!(
+        "schema version {}, audit chain ok ({} rows)",
+        r.schema_version, r.audit_rows
+    )
+}
+
+/// `bridgex-server backup <dest>` and `restore-check <file>`; `args` follow the subcommand.
+fn db_cmd(cmd: &str, args: &[String], out: &mut impl std::io::Write) -> anyhow::Result<()> {
+    use bridgex_server::store::{backup, DB_FILE};
+    let o = parse_db_opts(args)?;
+    let cfg = o
+        .config
+        .as_deref()
+        .map(bridgex_server::Config::load)
+        .transpose()
+        .context("loading config")?;
+    let key = db_key(&o, cfg.as_ref())?;
+    if cmd == "backup" {
+        let dir = o
+            .state_dir
+            .clone()
+            .or_else(|| cfg.as_ref()?.state.as_ref().map(|s| s.dir.clone()))
+            .context("no state directory: pass --config (with [state]) or --state-dir")?;
+        let r = backup::backup(&dir.join(DB_FILE), &o.file, key.as_ref())?;
+        writeln!(
+            out,
+            "backup written to {}: {}",
+            o.file.display(),
+            describe(&r)
+        )?;
+    } else {
+        let r = backup::restore_check(&o.file, key.as_ref()).map_err(|e| {
+            if key.is_none() && e.to_string().contains("audit chain") {
+                anyhow::anyhow!(
+                    "{e} (if the audit log is keyed, pass --config or --audit-key-file)"
+                )
+            } else {
+                e.into()
+            }
+        })?;
+        writeln!(out, "{}: ok, {}", o.file.display(), describe(&r))?;
+    }
+    Ok(())
+}
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
+    let argv: Vec<String> = std::env::args().skip(1).collect();
+    if let Some(cmd @ ("backup" | "restore-check")) = argv.first().map(String::as_str) {
+        return db_cmd(cmd, &argv[1..], &mut std::io::stdout().lock());
+    }
+    if std::env::args().nth(1).as_deref() == Some("hash-password") {
+        return hash_password_cmd(&mut std::io::stdin().lock(), &mut std::io::stdout().lock());
+    }
     tracing_subscriber::fmt()
         .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()))
         .init();
@@ -130,6 +257,66 @@ mod tests {
         )
         .unwrap();
         cfg
+    }
+
+    fn sv(a: &[&str]) -> Vec<String> {
+        a.iter().map(|s| (*s).to_owned()).collect()
+    }
+
+    #[test]
+    fn backup_and_restore_check_commands() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("state");
+        bridgex_server::store::Store::open(&state).unwrap();
+        let dest = dir.path().join("out.db");
+        let mut out = Vec::new();
+        let args = sv(&[
+            dest.to_str().unwrap(),
+            "--state-dir",
+            state.to_str().unwrap(),
+        ]);
+        let conn = bridgex_server::store::Store::open(&state)
+            .unwrap()
+            .writer_connection()
+            .unwrap();
+        let d = serde_json::json!({});
+        bridgex_server::store::audit::append(
+            &conn,
+            None,
+            1,
+            &bridgex_server::store::audit::AuditEntry {
+                actor: "t",
+                action: "a.b",
+                target: None,
+                details: &d,
+                ip: None,
+            },
+        )
+        .unwrap();
+        db_cmd("backup", &args, &mut out).unwrap();
+        assert!(dest.exists());
+        assert!(String::from_utf8(out.clone())
+            .unwrap()
+            .contains("audit chain ok (1 rows)"));
+        assert!(db_cmd("backup", &args, &mut out).is_err(), "no overwrite");
+        db_cmd("restore-check", &sv(&[dest.to_str().unwrap()]), &mut out).unwrap();
+        assert!(db_cmd("backup", &sv(&[]), &mut out).is_err());
+        assert!(db_cmd("restore-check", &sv(&["x", "--bogus"]), &mut out).is_err());
+        assert!(db_cmd("restore-check", &sv(&["a", "b"]), &mut out).is_err());
+    }
+
+    #[test]
+    fn hash_password_cmd_round_trips_and_refuses_empty() {
+        let mut out = Vec::new();
+        hash_password_cmd(&mut &b"hunter2-hunter2\r\n"[..], &mut out).unwrap();
+        let phc = String::from_utf8(out).unwrap();
+        assert!(bridgex_server::verify_phc(phc.trim(), "hunter2-hunter2"));
+        assert!(!bridgex_server::verify_phc(phc.trim(), "hunter2-hunter2\r"));
+        for empty in [&b""[..], b"\n", b"\r\n"] {
+            let mut out = Vec::new();
+            assert!(hash_password_cmd(&mut &empty[..], &mut out).is_err());
+            assert!(out.is_empty());
+        }
     }
 
     #[test]

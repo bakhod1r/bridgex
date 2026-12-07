@@ -15,7 +15,14 @@ RestartSec=2
 LimitNOFILE=65536
 TimeoutStopSec=40
 UMask=0077
+# The console database (SQLite, WAL: bridgex.db, -wal, -shm, pre-migration .bak copies and backups/)
+# lives in /var/lib/bridgex. StateDirectory= makes exactly that directory writable (0700, owned by
+# the service user) while ProtectSystem=strict keeps the rest of the filesystem read-only. If you
+# point state.dir elsewhere, add ReadWritePaths=<dir> via `systemctl edit bridgex` (and, for
+# bridgex-backup.service, reset ConditionPathExists= and set it to <dir>/bridgex.db plus
+# ReadWritePaths=<dir>); do not loosen anything else.
 StateDirectory=bridgex
+StateDirectoryMode=0700
 
 # Hardening: the server only needs to bind sockets and read its config and TLS files.
 NoNewPrivileges=yes

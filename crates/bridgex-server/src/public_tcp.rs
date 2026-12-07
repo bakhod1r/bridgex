@@ -46,6 +46,26 @@ fn admit(sock: TcpStream, peer: SocketAddr, tunnel: &Arc<Tunnel>, sh: &Shared) {
         }
         return;
     }
+    if tunnel.paused().is_some() {
+        sh.metrics
+            .public_conn(tunnel.protocol, PublicResult::Rejected);
+        if sh.events.is_some() {
+            if let Some(l) = tcp_log(sh, tunnel, peer) {
+                l.reject("paused", None);
+            }
+        }
+        return;
+    }
+    if sh
+        .access
+        .as_ref()
+        .is_some_and(|a| a.over_budget(tunnel.user.as_str()).is_some())
+    {
+        sh.metrics
+            .public_conn(tunnel.protocol, PublicResult::Limited);
+        log_limited(sh, tunnel, peer);
+        return;
+    }
     // Global cap first: nothing is allocated for the excess.
     let global = match &sh.public_limit {
         Some(l) => match Arc::clone(l).try_acquire_owned() {

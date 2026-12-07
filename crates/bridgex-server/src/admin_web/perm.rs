@@ -159,41 +159,40 @@ use Permission::{
 pub const ROUTES: &[(&str, &str, Access)] = &[
     ("GET", "/session", Access::Any),
     ("POST", "/logout", Access::Any),
-    ("GET", "/stats/summary", Access::Perm(ViewDashboard)),
-    ("GET", "/stats/timeseries", Access::Perm(ViewDashboard)),
-    ("GET", "/stats/status", Access::Perm(ViewDashboard)),
-    ("GET", "/stats/latency", Access::Perm(ViewDashboard)),
-    ("GET", "/stats/top", Access::Perm(ViewDashboard)),
+    ("GET", "/stats/overview", Access::Perm(ViewDashboard)),
     ("GET", "/anomalies", Access::Perm(ViewDashboard)),
     ("GET", "/system", Access::Perm(ViewDashboard)),
+    ("GET", "/stream", Access::Any),
     ("GET", "/tunnels", Access::Perm(ViewTunnels)),
     ("GET", "/tunnels/history", Access::Perm(ViewTunnels)),
-    ("GET", "/requests", Access::Perm(ViewActivity)),
-    ("GET", "/stream", Access::Any),
-    ("DELETE", "/tunnels/*", Access::Perm(Kick)),
-    ("POST", "/live/pause", Access::Perm(Pause)),
-    ("POST", "/live/resume", Access::Perm(Pause)),
+    ("POST", "/tunnels/*/kick", Access::Perm(Kick)),
+    ("POST", "/tunnels/*/pause", Access::Perm(Pause)),
+    ("POST", "/tunnels/*/resume", Access::Perm(Pause)),
+    ("GET", "/activity", Access::Perm(ViewActivity)),
     ("GET", "/users", Access::Perm(ManageUsers)),
     ("GET", "/users/*", Access::Perm(ManageUsers)),
-    ("GET", "/users/*/tokens", Access::Perm(ManageUsers)),
     ("GET", "/roles", Access::Perm(ManageUsers)),
     ("POST", "/users", Access::Perm(ManageUsers)),
     ("PATCH", "/users/*", Access::Perm(ManageUsers)),
     ("POST", "/users/*/approve", Access::Perm(ManageUsers)),
     ("POST", "/users/*/reject", Access::Perm(ManageUsers)),
+    ("POST", "/users/*/reconsider", Access::Perm(ManageUsers)),
     ("POST", "/users/*/block", Access::Perm(ManageUsers)),
     ("POST", "/users/*/unblock", Access::Perm(ManageUsers)),
-    ("POST", "/users/*/password-reset", Access::Perm(ManageUsers)),
+    ("POST", "/users/*/disable", Access::Perm(ManageUsers)),
+    ("POST", "/users/*/enable", Access::Perm(ManageUsers)),
+    ("POST", "/users/*/reset-password", Access::Perm(ManageUsers)),
     ("POST", "/users/*/tokens", Access::Perm(ManageUsers)),
     ("DELETE", "/users/*/tokens/*", Access::Perm(ManageUsers)),
     ("PUT", "/roles/*", Access::Perm(ManageUsers)),
     ("GET", "/audit", Access::Perm(ViewAudit)),
-    ("GET", "/reserved", Access::Perm(ManageSetup)),
-    ("POST", "/reserved", Access::Perm(ManageSetup)),
-    ("DELETE", "/reserved/*", Access::Perm(ManageSetup)),
-    ("GET", "/ip-blocks", Access::Perm(ManageSetup)),
-    ("POST", "/ip-blocks", Access::Perm(ManageSetup)),
-    ("DELETE", "/ip-blocks/*", Access::Perm(ManageSetup)),
+    ("GET", "/audit/verify", Access::Perm(ViewAudit)),
+    ("GET", "/reserved-names", Access::Perm(ManageSetup)),
+    ("POST", "/reserved-names", Access::Perm(ManageSetup)),
+    ("DELETE", "/reserved-names/*", Access::Perm(ManageSetup)),
+    ("GET", "/ipblocks", Access::Perm(ManageSetup)),
+    ("POST", "/ipblocks", Access::Perm(ManageSetup)),
+    ("DELETE", "/ipblocks/*", Access::Perm(ManageSetup)),
     ("GET", "/rules", Access::Perm(ManageSetup)),
     ("POST", "/rules", Access::Perm(ManageSetup)),
     ("PATCH", "/rules/*", Access::Perm(ManageSetup)),
@@ -253,15 +252,17 @@ mod tests {
     fn route_table_matching() {
         let l = |m: &str, p: &str| lookup(&m.parse().unwrap(), p);
         assert_eq!(l("GET", "/session"), Some(Access::Any));
-        assert_eq!(l("DELETE", "/tunnels/abc"), Some(Access::Perm(Kick)));
-        assert_eq!(l("DELETE", "/tunnels/"), None);
-        assert_eq!(l("DELETE", "/tunnels"), None);
+        assert_eq!(l("POST", "/tunnels/abc/kick"), Some(Access::Perm(Kick)));
+        assert_eq!(l("POST", "/tunnels//kick"), None);
+        assert_eq!(l("DELETE", "/tunnels/abc"), None);
+        assert_eq!(l("POST", "/tunnels/abc/pause"), Some(Access::Perm(Pause)));
         assert_eq!(
             l("GET", "/tunnels/history"),
             Some(Access::Perm(ViewTunnels))
         );
-        assert_eq!(l("POST", "/live/pause"), Some(Access::Perm(Pause)));
-        assert_eq!(l("GET", "/users/7/tokens"), Some(Access::Perm(ManageUsers)));
+        assert_eq!(l("POST", "/live/pause"), None);
+        assert_eq!(l("GET", "/users/7/tokens"), None);
+        assert_eq!(l("GET", "/audit/verify"), Some(Access::Perm(ViewAudit)));
         assert_eq!(l("POST", "/session"), None);
         assert_eq!(l("GET", "/nope"), None);
         assert_eq!(l("GET", "/users/7/tokens/x/y"), None);

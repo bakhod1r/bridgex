@@ -167,6 +167,16 @@ fn base_url_ok(url: &str) -> bool {
             .is_ok_and(|ip| ip.is_loopback())
 }
 
+/// `scheme://authority` of a base URL accepted by [`base_url_ok`], for CSP `form-action`.
+pub(crate) fn origin_of(url: &str) -> Option<String> {
+    if !base_url_ok(url) {
+        return None;
+    }
+    let (scheme, rest) = url.split_once("://")?;
+    let auth = rest.split(['/', '?', '#']).next()?;
+    (!auth.is_empty()).then(|| format!("{scheme}://{auth}"))
+}
+
 impl GithubConfig {
     /// With `approval` registration the lists only auto-approve, so they may be empty.
     fn validate(&self, approval: bool) -> Result<(), ConfigError> {
@@ -395,6 +405,18 @@ pub struct AdminConfig {
     pub login_global_per_min: u32,
     pub sse_max_clients: usize,
     pub sse_tick_secs: u32,
+    /// Anomaly detector window in minutes (compared with the hour before it).
+    pub anomaly_window_mins: u32,
+    /// 5xx share of the window's requests that raises a finding (`0.0..=1.0`).
+    pub anomaly_5xx_ratio: f64,
+    /// Fewest requests in the window before 5xx and traffic findings are considered.
+    pub anomaly_min_requests: u64,
+    /// Window request rate over the trailing per-window baseline that counts as a spike.
+    pub anomaly_traffic_factor: f64,
+    /// Failed console sign-ins from one address prefix within 10 minutes.
+    pub anomaly_auth_failures: u32,
+    /// Tunnels one user opened within 10 minutes.
+    pub anomaly_new_tunnels: u32,
     /// Allow plain HTTP from loopback peers (tests and local dev only).
     pub dev_insecure_http: bool,
 }
@@ -421,6 +443,12 @@ impl Default for AdminConfig {
             login_global_per_min: 60,
             sse_max_clients: 32,
             sse_tick_secs: 2,
+            anomaly_window_mins: 5,
+            anomaly_5xx_ratio: 0.25,
+            anomaly_min_requests: 50,
+            anomaly_traffic_factor: 5.0,
+            anomaly_auth_failures: 20,
+            anomaly_new_tunnels: 20,
             dev_insecure_http: false,
         }
     }
@@ -525,6 +553,24 @@ impl AdminConfig {
         }
         if !(1..=60).contains(&self.sse_tick_secs) {
             return bad("admin.sse_tick_secs must be 1..=60");
+        }
+        if !(1..=60).contains(&self.anomaly_window_mins) {
+            return bad("admin.anomaly_window_mins must be 1..=60");
+        }
+        if !(self.anomaly_5xx_ratio > 0.0 && self.anomaly_5xx_ratio <= 1.0) {
+            return bad("admin.anomaly_5xx_ratio must be > 0.0 and <= 1.0");
+        }
+        if !(1..=10_000_000).contains(&self.anomaly_min_requests) {
+            return bad("admin.anomaly_min_requests must be 1..=10000000");
+        }
+        if !(self.anomaly_traffic_factor >= 1.5 && self.anomaly_traffic_factor <= 10_000.0) {
+            return bad("admin.anomaly_traffic_factor must be 1.5..=10000");
+        }
+        if !(1..=1_000_000).contains(&self.anomaly_auth_failures) {
+            return bad("admin.anomaly_auth_failures must be 1..=1000000");
+        }
+        if !(1..=1_000_000).contains(&self.anomaly_new_tunnels) {
+            return bad("admin.anomaly_new_tunnels must be 1..=1000000");
         }
         if !self.enabled {
             return Ok(());
@@ -1553,7 +1599,14 @@ default_max_tunnels = 7
     #[test]
     fn admin_numeric_bounds() {
         type Tweak = fn(&mut AdminConfig);
-        let cases: [(&str, Tweak); 10] = [
+        let cases: [(&str, Tweak); 17] = [
+            ("anomaly_window_mins", |a| a.anomaly_window_mins = 0),
+            ("anomaly_5xx_ratio", |a| a.anomaly_5xx_ratio = 0.0),
+            ("anomaly_5xx_ratio", |a| a.anomaly_5xx_ratio = 1.5),
+            ("anomaly_min_requests", |a| a.anomaly_min_requests = 0),
+            ("anomaly_traffic_factor", |a| a.anomaly_traffic_factor = 1.0),
+            ("anomaly_auth_failures", |a| a.anomaly_auth_failures = 0),
+            ("anomaly_new_tunnels", |a| a.anomaly_new_tunnels = 0),
             ("session_idle_mins", |a| a.session_idle_mins = 0),
             ("session_idle_mins", |a| a.session_idle_mins = 1441),
             ("session_max_hours", |a| a.session_max_hours = 0),

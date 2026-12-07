@@ -24,6 +24,16 @@ jobs:
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo test --workspace
+  deploy-scripts:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - run: shellcheck scripts/*.sh deploy/*.sh deploy/bridgex-*
+      - run: deploy/test-deploy.sh
+      - run: deploy/test-backup.sh
+      - run: deploy/test-unit-sync.sh
+      - run: systemd-analyze verify deploy/systemd/bridgex.service deploy/systemd/bridgex-backup.service deploy/systemd/bridgex-backup.timer
+        continue-on-error: true # verify warns about the absent /opt/bridgex paths on a runner
   macos:
     runs-on: macos-latest
     steps:
@@ -55,6 +65,38 @@ jobs:
         with:
           name: lcov
           path: lcov.info
+          if-no-files-found: ignore
+  e2e:
+    # Real-browser end-to-end run of the admin console against scripts/console-demo.sh.
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: e2e/package-lock.json
+      - run: cargo build -p bridgex-server -p bridgex-client
+      - run: npm ci
+        working-directory: e2e
+      - run: npx playwright install --with-deps chromium
+        working-directory: e2e
+      - run: npx playwright test
+        working-directory: e2e
+        env:
+          BRIDGEX_SKIP_BUILD: "1"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: failure()
+        with:
+          name: e2e-report
+          path: |
+            e2e/playwright-report
+            e2e/test-results
           if-no-files-found: ignore
   supply-chain:
     runs-on: ubuntu-latest

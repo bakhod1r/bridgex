@@ -60,6 +60,8 @@ jobs:
         run: |
           tool=cargo
           if [ "${{ matrix.cross }}" = "true" ]; then tool=cross; fi
+          # PKGS is a space-separated list of "-p crate" words; splitting is intentional.
+          # shellcheck disable=SC2086
           $tool build --release --locked --target ${{ matrix.target }} $PKGS
       - name: Package
         shell: bash
@@ -253,13 +255,27 @@ jobs:
     runs-on: ubuntu-latest
     continue-on-error: true   # stays green until the tap repo and TAP_TOKEN exist
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - name: Check tap token
+        id: tap
+        env:
+          TAP_TOKEN: ${{ secrets.TAP_TOKEN }}
+        run: |
+          if [ -n "$TAP_TOKEN" ]; then
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+            echo "::notice title=Homebrew tap skipped::Repo secret TAP_TOKEN is not configured; skipping the tap update."
+          fi
+      - if: steps.tap.outputs.enabled == 'true'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - if: steps.tap.outputs.enabled == 'true'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           repository: bakhod1r/homebrew-bridgex
           token: ${{ secrets.TAP_TOKEN }}
           path: tap
       - name: Generate formula
+        if: steps.tap.outputs.enabled == 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
@@ -267,6 +283,7 @@ jobs:
           scripts/gen-formula.sh "$GITHUB_REF_NAME" > tap/Formula/bridgex.rb
           cat tap/Formula/bridgex.rb
       - name: Push
+        if: steps.tap.outputs.enabled == 'true'
         working-directory: tap
         run: |
           git config user.name "github-actions[bot]"

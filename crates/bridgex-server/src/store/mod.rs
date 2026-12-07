@@ -4,9 +4,11 @@
 
 pub mod admin;
 pub mod audit;
+pub mod backup;
 pub mod local;
 pub mod retention;
 pub mod rollup;
+pub mod stats;
 pub mod users;
 pub mod writer;
 
@@ -49,6 +51,11 @@ const MIGRATIONS: &[&str] = &[
     include_str!("migrations/0004_users_role.sql"),
     include_str!("migrations/0005_local_credentials.sql"),
 ];
+
+/// Newest schema version this binary knows (`PRAGMA user_version` after all migrations).
+pub fn schema_version() -> u32 {
+    u32::try_from(MIGRATIONS.len()).unwrap_or(u32::MAX)
+}
 
 /// Store failures.
 #[derive(Debug, thiserror::Error)]

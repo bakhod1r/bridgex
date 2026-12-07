@@ -247,6 +247,22 @@ pub fn create_user(
     status: UserStatus,
     role: Role,
 ) -> Result<i64, StoreError> {
+    let t = tx(conn)?;
+    let id = create_user_in(&t, key, actor, ts, user_key, status, role)?;
+    t.commit()?;
+    Ok(id)
+}
+
+/// [`create_user`] inside the caller's transaction (which also commits it).
+pub(super) fn create_user_in(
+    t: &Connection,
+    key: Option<&AuditKey>,
+    actor: &str,
+    ts: i64,
+    user_key: &str,
+    status: UserStatus,
+    role: Role,
+) -> Result<i64, StoreError> {
     let (provider, subject) = user_key
         .split_once(':')
         .filter(|(p, s)| !p.is_empty() && !s.is_empty() && s.len() <= 200)
@@ -256,7 +272,6 @@ pub fn create_user(
             "unknown provider {provider:?}"
         )));
     }
-    let t = tx(conn)?;
     let (approved_at, approved_by) = if status == UserStatus::Active {
         (Some(ts), Some(actor))
     } else {
@@ -281,7 +296,7 @@ pub fn create_user(
     }
     let id = t.last_insert_rowid();
     append(
-        &t,
+        t,
         key,
         &row(
             actor,
@@ -291,7 +306,6 @@ pub fn create_user(
             serde_json::json!({ "status": status.as_str(), "role": role.as_str() }),
         ),
     )?;
-    t.commit()?;
     Ok(id)
 }
 

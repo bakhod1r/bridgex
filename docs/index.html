@@ -251,8 +251,8 @@
 
   <section id="console">
     <div class="wrap">
-      <h2>Admin console <span class="badge-dev">in development</span></h2>
-      <p class="sub">An approval-gated console served by the server itself: who is online, what they run, and how it performs. Sign in with GitHub, Google or a local super admin.</p>
+      <h2>Admin console <span class="badge-dev">beta</span></h2>
+      <p class="sub">An approval-gated console served by the server itself: who is online, what they run, and how it performs. Sign in with GitHub, Google or a local super admin. Includes online database backup, verification and a rollback runbook.</p>
       <figure class="tour"><img src="assets/console-tour.gif" alt="Tour of the admin console: sign-in, overview, tunnels, users, roles and limits, statistics and setup checks" width="960" height="600" loading="lazy"></figure>
       <div class="shots">
         <figure><img src="assets/screenshots/overview.png" alt="Overview with KPIs, traffic and status codes" loading="lazy"><figcaption>Live overview: traffic, errors, latency.</figcaption></figure>
@@ -260,7 +260,7 @@
         <figure><img src="assets/screenshots/statistics.png" alt="Statistics: bandwidth, status codes and latency" loading="lazy"><figcaption>Statistics per user and tunnel.</figcaption></figure>
         <figure><img src="assets/screenshots/setup-dns.png" alt="Setup and DNS checks" loading="lazy"><figcaption>Setup: DNS records, config and live checks.</figcaption></figure>
       </div>
-      <p class="sub" style="margin-top:16px">Screens come from the design mock with simulated data. The server side is being built in phases, see <a href="https://github.com/bakhod1r/bridgex/blob/main/ADMIN_PLAN.md">ADMIN_PLAN.md</a>.</p>
+      <p class="sub" style="margin-top:16px">Screens come from the design mock with simulated data. Built: GitHub, Google and local sign-in, roles (read-only), tunnels, users, quotas, audit log, live stats over SSE. Not built yet: the abuse rules engine, role editing and a separate Statistics page. See the <a href="https://github.com/bakhod1r/bridgex#admin-console">README</a> for setup, backup and rollback.</p>
     </div>
   </section>
 

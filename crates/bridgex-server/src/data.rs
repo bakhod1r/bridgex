@@ -18,6 +18,8 @@ use crate::tls::{HandshakeError, PublicStream};
 use crate::tunnel::{DataSlot, Tunnel};
 use crate::Shared;
 
+/// How often a running splice is charged to its user's daily byte budget.
+const QUOTA_TICK: Duration = Duration::from_secs(1);
 /// One deadline for TLS handshake plus `Pair` frame.
 const PAIR_TIMEOUT: Duration = Duration::from_secs(5);
 /// Shorter deadline for sockets that are not from the control IP.
@@ -178,9 +180,31 @@ async fn pair(sock: TcpStream, unpaired: DataSlot, tunnel: Arc<Tunnel>, sh: Arc<
         }
         copy_bidirectional(&mut socket, &mut data).await
     };
+    // Bytes already charged to the user's daily budget (the rest is charged at the end).
+    let charged = AtomicU64::new(0);
+    let quota_watch = async {
+        let (Some(a), Some((st, _))) = (sh.access.as_ref(), stats.as_ref()) else {
+            return std::future::pending::<()>().await;
+        };
+        let n = std::sync::atomic::Ordering::Relaxed;
+        let mut tick = tokio::time::interval(QUOTA_TICK);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tick.tick().await;
+            let total = st.bytes_in.load(n) + prefix_len + st.bytes_out.load(n);
+            let delta = total.saturating_sub(charged.swap(total, n));
+            a.charge(tunnel.user.as_str(), delta);
+            if a.over_budget(tunnel.user.as_str()).is_some() {
+                return;
+            }
+        }
+    };
     tokio::select! {
         biased;
         () = tunnel.closed.cancelled() => {}
+        () = quota_watch => {
+            tracing::debug!(tunnel = %tunnel.id, "splice closed: daily byte quota exceeded");
+        }
         () = idle_watch(&activity, sh.cfg.limits.idle_timeout()) => {
             tracing::debug!(tunnel = %tunnel.id, "splice closed after idle timeout");
         }
@@ -198,6 +222,11 @@ async fn pair(sock: TcpStream, unpaired: DataSlot, tunnel: Arc<Tunnel>, sh: Arc<
             st.bytes_out.load(std::sync::atomic::Ordering::Relaxed),
             std::sync::atomic::Ordering::Relaxed,
         );
+        if let Some(a) = &sh.access {
+            let n = std::sync::atomic::Ordering::Relaxed;
+            let total = st.bytes_in.load(n) + prefix_len + st.bytes_out.load(n);
+            a.charge(tunnel.user.as_str(), total.saturating_sub(charged.load(n)));
+        }
         m.paired(&st, prefix_len);
     }
 }

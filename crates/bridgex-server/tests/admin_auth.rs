@@ -1023,41 +1023,39 @@ async fn per_ip_limit_uses_v6_slash_64_and_a_global_limit_exists() {
 
 /// (method, concrete path, permission) straight from ADMIN_PLAN section 7a.
 const ROUTES: &[(&str, &str, &str)] = &[
-    ("GET", "/stats/summary", "view_dashboard"),
-    ("GET", "/stats/timeseries", "view_dashboard"),
-    ("GET", "/stats/status", "view_dashboard"),
-    ("GET", "/stats/latency", "view_dashboard"),
-    ("GET", "/stats/top", "view_dashboard"),
+    ("GET", "/stats/overview", "view_dashboard"),
     ("GET", "/anomalies", "view_dashboard"),
     ("GET", "/system", "view_dashboard"),
     ("GET", "/tunnels", "view_tunnels"),
     ("GET", "/tunnels/history", "view_tunnels"),
-    ("GET", "/requests", "view_activity"),
-    ("GET", "/stream", ""),
-    ("DELETE", "/tunnels/abc", "kick"),
-    ("POST", "/live/pause", "pause"),
-    ("POST", "/live/resume", "pause"),
+    ("GET", "/activity", "view_activity"),
+    ("POST", "/tunnels/abc/kick", "kick"),
+    ("POST", "/tunnels/abc/pause", "pause"),
+    ("POST", "/tunnels/abc/resume", "pause"),
     ("GET", "/users", "manage_users"),
     ("GET", "/users/7", "manage_users"),
-    ("GET", "/users/7/tokens", "manage_users"),
     ("GET", "/roles", "manage_users"),
     ("POST", "/users", "manage_users"),
     ("PATCH", "/users/7", "manage_users"),
     ("POST", "/users/7/approve", "manage_users"),
     ("POST", "/users/7/reject", "manage_users"),
+    ("POST", "/users/7/reconsider", "manage_users"),
     ("POST", "/users/7/block", "manage_users"),
     ("POST", "/users/7/unblock", "manage_users"),
-    ("POST", "/users/7/password-reset", "manage_users"),
+    ("POST", "/users/7/disable", "manage_users"),
+    ("POST", "/users/7/enable", "manage_users"),
+    ("POST", "/users/7/reset-password", "manage_users"),
     ("POST", "/users/7/tokens", "manage_users"),
     ("DELETE", "/users/7/tokens/9", "manage_users"),
     ("PUT", "/roles/member", "manage_users"),
     ("GET", "/audit", "view_audit"),
-    ("GET", "/reserved", "manage_setup"),
-    ("POST", "/reserved", "manage_setup"),
-    ("DELETE", "/reserved/name", "manage_setup"),
-    ("GET", "/ip-blocks", "manage_setup"),
-    ("POST", "/ip-blocks", "manage_setup"),
-    ("DELETE", "/ip-blocks/3", "manage_setup"),
+    ("GET", "/audit/verify", "view_audit"),
+    ("GET", "/reserved-names", "manage_setup"),
+    ("POST", "/reserved-names", "manage_setup"),
+    ("DELETE", "/reserved-names/name", "manage_setup"),
+    ("GET", "/ipblocks", "manage_setup"),
+    ("POST", "/ipblocks", "manage_setup"),
+    ("DELETE", "/ipblocks/3", "manage_setup"),
     ("GET", "/rules", "manage_setup"),
     ("POST", "/rules", "manage_setup"),
     ("PATCH", "/rules/3", "manage_setup"),
@@ -1070,6 +1068,9 @@ const UNLISTED: &[(&str, &str)] = &[
     ("GET", "/logout"),
     ("PUT", "/users"),
     ("GET", "/users/7/unknown"),
+    ("GET", "/users/7/tokens"),
+    ("POST", "/live/pause"),
+    ("DELETE", "/tunnels/abc"),
     ("DELETE", "/audit"),
     ("GET", "/"),
 ];
@@ -1154,11 +1155,17 @@ async fn authorization_table_401_vs_403_per_role_per_route() {
             )
             .await;
             let allowed = perm.is_empty() || role_perms(role).contains(perm);
-            // Authorised-but-unbuilt routes answer 501 until A5+ implements them.
-            let want = if allowed { 501 } else { 403 };
-            assert_eq!(status(&r), want, "{role} {m} {p}: {r}");
-            if !allowed {
-                assert_eq!(body_json(&r)["error"]["code"], "forbidden");
+            // Past the gate the handler answers (200/400/404/501 for these bare requests);
+            // only the gate itself says `forbidden` or 401.
+            let code = body_json(&r)["error"]["code"].clone();
+            if allowed {
+                assert!(
+                    status(&r) != 401 && code != "forbidden",
+                    "{role} {m} {p}: {r}"
+                );
+            } else {
+                assert_eq!(status(&r), 403, "{role} {m} {p}: {r}");
+                assert_eq!(code, "forbidden");
             }
         }
         for (m, p) in UNLISTED {
@@ -1195,7 +1202,7 @@ async fn pause_stays_admin_only_even_if_the_stored_map_grants_it() {
     let r = mutate(
         &e,
         "POST",
-        "/admin/api/live/pause",
+        "/admin/api/tunnels/x/pause",
         &sid,
         Some(&csrf),
         Some(&o),
@@ -1204,14 +1211,14 @@ async fn pause_stays_admin_only_even_if_the_stored_map_grants_it() {
     assert_eq!(status(&r), 403);
     let r = mutate(
         &e,
-        "DELETE",
-        "/admin/api/tunnels/x",
+        "POST",
+        "/admin/api/tunnels/x/kick",
         &sid,
         Some(&csrf),
         Some(&o),
     )
     .await;
-    assert_eq!(status(&r), 501, "kick granted by the persisted map");
+    assert_eq!(status(&r), 404, "kick granted by the persisted map: {r}");
     let r = mutate(&e, "GET", "/admin/api/tunnels", &sid, None, None).await;
     assert_eq!(status(&r), 403, "view_tunnels removed by the persisted map");
     let perms = body_json(&get_session(&e, &sid).await)["permissions"].clone();
@@ -1583,7 +1590,7 @@ async fn local_bootstrap_login_forces_password_change_then_db_hash_wins() {
     let r = mutate(
         &e,
         "POST",
-        "/admin/api/live/pause",
+        "/admin/api/tunnels/x/pause",
         &sid,
         Some(&csrf_of(&sid)),
         Some(&origin()),
@@ -1639,7 +1646,7 @@ async fn local_bootstrap_login_forces_password_change_then_db_hash_wins() {
         false
     );
     let r = api_get(&e, &sid, "/admin/api/tunnels").await;
-    assert_eq!(status(&r), 501, "past the gate: {r}");
+    assert_eq!(status(&r), 200, "past the gate: {r}");
     assert_eq!(status(&get_session(&e, &other).await), 401);
     assert_eq!(count_sessions(&e).await, 1);
 

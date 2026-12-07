@@ -8,16 +8,49 @@
 # contain bridgex-server.minisig and `minisign -V` must accept it against that pinned key.
 # If the key file does not exist, a loud warning is printed and the deploy continues UNVERIFIED.
 # This is temporary: it becomes mandatory once the release workflow signs binaries (S0-3).
+#
+# Database safety (admin console): when <state>/bridgex.db exists, a consistent pre-deploy backup
+# is taken with the NEW binary (`bridgex-server backup`) before the symlink moves; if that fails the
+# deploy aborts (exit 7) with the old release still active. The backup
+# (<state>/backups/pre-deploy-<tag>-<utc>.db, newest 10 kept) is never removed by a rollback.
+# A failed health check puts the previous release symlink back. The database is NOT rewritten
+# automatically: if the new release already migrated it, the old binary refuses it (by design) and
+# the operator restores the pre-deploy backup (see README, "Backup, restore, rollback").
 set -euo pipefail
 tag="${1:-}"
 [[ "$tag" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9.]+)?$ ]] || { echo "invalid tag" >&2; exit 2; }
 
 BASE=/opt/bridgex
+# Read `dir` from the [state] section of the server config (plain grep/sed, never eval). Prints the
+# path; prints nothing when the section or key is absent. Returns 1 (message on stderr) when the
+# value is unsafe: it must be absolute, without ".." components, backslashes or control characters.
+state_dir_from_config() {
+  local conf="$1" v
+  [ -r "$conf" ] || return 0
+  v="$(sed -n '/^[[:space:]]*\[state\][[:space:]]*$/,/^[[:space:]]*\[/{s/^[[:space:]]*dir[[:space:]]*=[[:space:]]*"\([^"]*\)"[[:space:]]*\(#.*\)\{0,1\}$/\1/p;}' "$conf" | head -n1)"
+  [ -n "$v" ] || return 0
+  if [[ "$v" != /* || "$v" =~ [[:cntrl:]] || "$v" == *\\* || "/$v/" == */../* ]]; then
+    echo "refusing unsafe [state] dir in $conf" >&2
+    return 1
+  fi
+  printf '%s\n' "$v"
+}
+STATE=/var/lib/bridgex
+TRIES=30
 TESTING=0
 # Test hook: only honoured when BRIDGEX_DEPLOY_TEST=1 is set explicitly; ignored otherwise.
 if [ "${BRIDGEX_DEPLOY_TEST:-}" = 1 ] && [ -n "${BRIDGEX_DEPLOY_BASE:-}" ]; then
   BASE="$BRIDGEX_DEPLOY_BASE"
+  STATE="${BRIDGEX_DEPLOY_STATE:-}"
+  TRIES="${BRIDGEX_DEPLOY_HEALTH_TRIES:-30}"
   TESTING=1
+fi
+# State dir: `[state] dir` from the config, else the default (test mode: $BASE/state).
+if [ -z "${BRIDGEX_DEPLOY_STATE:-}" ] || [ "$TESTING" != 1 ]; then
+  cfg_state="$(state_dir_from_config "$BASE/server.toml")" || exit 2
+  if [ -n "$cfg_state" ]; then STATE="$cfg_state"
+  elif [ "$TESTING" = 1 ]; then STATE="$BASE/state"
+  fi
 fi
 REL="$BASE/releases/$tag"
 LINK="$BASE/bin/bridgex-server"
@@ -94,11 +127,37 @@ fi
 
 prev=""
 [ -L "$LINK" ] && prev="$(readlink "$LINK")"
+
+# Pre-deploy database backup (only when the console database exists).
+predeploy=""
+if [ -f "$STATE/bridgex.db" ]; then
+  if [ "$TESTING" = 1 ]; then
+    install -d -m 700 "$STATE/backups"
+  else
+    install -d -m 700 -o bridgex -g bridgex "$STATE/backups"
+  fi
+  predeploy="$STATE/backups/pre-deploy-$tag-$(date -u +%Y%m%dT%H%M%SZ).db"
+  if ! runuser -u bridgex -- "$REL/$BIN" backup "$predeploy" --config "$BASE/server.toml" >&2; then
+    echo "pre-deploy database backup failed; not deploying (old release still active)" >&2
+    exit 7
+  fi
+  echo "pre-deploy backup: $predeploy"
+  # Keep the 10 newest by mtime (names carry version strings that do not sort), and never
+  # delete the backup just made.
+  n=0
+  # shellcheck disable=SC2012
+  while IFS= read -r f; do
+    n=$((n + 1))
+    [ "$n" -le 10 ] && continue
+    [ "$f" = "$predeploy" ] && continue
+    find "$f" -maxdepth 0 -type f -delete
+  done < <(ls -1t "$STATE"/backups/pre-deploy-*.db 2>/dev/null)
+fi
 ln -sfn "$REL/$BIN" "$LINK"
 systemctl restart bridgex
 
 healthy() {
-  for _ in $(seq 1 30); do
+  for _ in $(seq 1 "$TRIES"); do
     [ "$(curl -s -m2 http://127.0.0.1:9090/healthz || true)" = ok ] && return 0
     sleep 1
   done
@@ -112,6 +171,11 @@ else
   if [ -n "$prev" ]; then
     ln -sfn "$prev" "$LINK"
     systemctl restart bridgex
+    echo "previous release restored: $prev" >&2
+  fi
+  if [ -n "$predeploy" ]; then
+    echo "pre-deploy database backup kept: $predeploy" >&2
+    echo "if the old release will not start because the database was migrated, restore that backup (README, Backup, restore, rollback)" >&2
   fi
   exit 1
 fi

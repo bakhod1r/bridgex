@@ -1,0 +1,55 @@
+[Unit]
+Description=bridgex database backup
+Documentation=https://github.com/bakhod1r/bridgex
+ConditionPathExists=/var/lib/bridgex/bridgex.db
+
+[Service]
+Type=oneshot
+User=bridgex
+Group=bridgex
+ExecStart=/usr/local/sbin/bridgex-backup
+UMask=0077
+# Backups land in /var/lib/bridgex/backups (inside the service's own state directory).
+StateDirectory=bridgex
+StateDirectoryMode=0700
+TimeoutStartSec=15min
+Nice=10
+IOSchedulingClass=idle
+
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+PrivateNetwork=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+ProcSubset=pid
+PrivateUsers=yes
+RemoveIPC=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources
+RestrictAddressFamilies=AF_UNIX
+ReadOnlyPaths=/opt/bridgex
+
+# Custom [state] dir? The unit above is written for /var/lib/bridgex. Override it with a drop-in
+# (`systemctl edit bridgex-backup`):
+#   [Unit]
+#   ConditionPathExists=
+#   ConditionPathExists=<dir>/bridgex.db
+#   [Service]
+#   ReadWritePaths=<dir>
+# (empty ConditionPathExists= resets the list; StateDirectory=bridgex can stay, it is harmless.)

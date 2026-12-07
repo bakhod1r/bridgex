@@ -12,6 +12,10 @@ use tokio_util::sync::CancellationToken;
 use crate::transport::{BoxIo, Dialer};
 
 const DIAL_TIMEOUT: Duration = Duration::from_secs(5);
+/// The local service is on this machine or LAN, so it answers (or refuses) almost at once. A short
+/// limit makes a blackholed service (SYN never answered) turn into a fast 502 instead of leaving
+/// the visitor waiting until the server's pending timeout (504).
+const LOCAL_DIAL_TIMEOUT: Duration = Duration::from_secs(1);
 const PAIR_TIMEOUT: Duration = Duration::from_secs(5);
 /// After an error response, how long to let the peer finish before closing.
 const LINGER: Duration = Duration::from_secs(2);
@@ -39,13 +43,22 @@ fn bad_gateway() -> Vec<u8> {
     .into_bytes()
 }
 
+/// Run `connect` with a deadline, mapping expiry to `TimedOut`.
+async fn connect_within<F, T>(limit: Duration, connect: F) -> std::io::Result<T>
+where
+    F: std::future::Future<Output = std::io::Result<T>>,
+{
+    timeout(limit, connect)
+        .await
+        .map_err(|_| std::io::ErrorKind::TimedOut)?
+}
+
 async fn dial_local(t: &Target) -> std::io::Result<TcpStream> {
-    let s = timeout(
-        DIAL_TIMEOUT,
+    let s = connect_within(
+        LOCAL_DIAL_TIMEOUT,
         TcpStream::connect((t.local_host.as_str(), t.local_port)),
     )
-    .await
-    .map_err(|_| std::io::ErrorKind::TimedOut)??;
+    .await?;
     s.set_nodelay(true)?;
     Ok(s)
 }
@@ -66,15 +79,13 @@ pub(crate) async fn handle(t: &Target, conn_id: u64, cancel: CancellationToken) 
     }
 }
 
-async fn forward(t: &Target, conn_id: u64) {
-    // Dial both sides in parallel; a dead local service must not stop us from pairing, or the
-    // public side would wait for the server's pending timeout (504) instead of getting a 502.
-    let (local, data) = tokio::join!(dial_local(t), dial_data(t));
-    let mut data = match data {
+/// Dial the server data port and send the pairing frame; `None` after logging on failure.
+async fn dial_and_pair(t: &Target, conn_id: u64) -> Option<BoxIo> {
+    let mut data = match dial_data(t).await {
         Ok(d) => d,
         Err(e) => {
             tracing::warn!(conn_id, error = %e, "cannot reach server data port");
-            return;
+            return None;
         }
     };
     let pair = Pair {
@@ -82,11 +93,23 @@ async fn forward(t: &Target, conn_id: u64) {
         tunnel_id: t.tunnel_id.clone(),
     };
     match timeout(PAIR_TIMEOUT, write_frame(&mut data, &pair)).await {
-        Ok(Ok(())) => {}
-        Ok(Err(e)) => return tracing::warn!(conn_id, error = %e, "pairing failed"),
-        Err(_) => return tracing::warn!(conn_id, "pairing timed out"),
+        Ok(Ok(())) => Some(data),
+        Ok(Err(e)) => {
+            tracing::warn!(conn_id, error = %e, "pairing failed");
+            None
+        }
+        Err(_) => {
+            tracing::warn!(conn_id, "pairing timed out");
+            None
+        }
     }
+}
 
+async fn forward(t: &Target, conn_id: u64) {
+    // Dial and pair with the server while the local dial runs: pairing never waits for the local
+    // service, and a dead one (fails within LOCAL_DIAL_TIMEOUT) gets the visitor a 502 at once.
+    let (local, data) = tokio::join!(dial_local(t), dial_and_pair(t, conn_id));
+    let Some(mut data) = data else { return };
     let mut local = match local {
         Ok(l) => l,
         Err(e) => {
@@ -138,6 +161,22 @@ mod tests {
     async fn closed_port() -> u16 {
         let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
         l.local_addr().unwrap().port()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn blackholed_connect_times_out_at_the_local_limit() {
+        let start = tokio::time::Instant::now();
+        let r: std::io::Result<()> =
+            connect_within(LOCAL_DIAL_TIMEOUT, std::future::pending()).await;
+        assert_eq!(r.unwrap_err().kind(), std::io::ErrorKind::TimedOut);
+        assert_eq!(start.elapsed(), LOCAL_DIAL_TIMEOUT);
+        assert!(LOCAL_DIAL_TIMEOUT < DIAL_TIMEOUT);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn healthy_connect_passes_through() {
+        let r = connect_within(LOCAL_DIAL_TIMEOUT, async { Ok(7) }).await;
+        assert_eq!(r.unwrap(), 7);
     }
 
     #[test]

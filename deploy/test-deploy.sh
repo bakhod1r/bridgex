@@ -58,5 +58,72 @@ check "symlink swapped" "$(readlink "$base/bin/bridgex-server")" "$base/releases
 grep -q -- '-u bridgex' "$RUNUSER_LOG"; check "smoke test ran as bridgex" "$?" 0
 grep -q 'WARNING' "$work/out"; check "unsigned warning printed" "$?" 0
 
+# --- pre-deploy backup + health-check rollback ---
+# fake server binary: `backup <dest>` copies the "db"; --help works.
+mkbin2() { printf '#!/bin/sh\n[ "$1" = backup ] && { [ -n "$FAKE_BACKUP_FAIL" ] && exit 1; cp "$FAKE_DB" "$2"; }\nexit 0\n' > "$1"; chmod 755 "$1"; }
+mkbin2 "$src/bridgex-server"; tar -czf "$work/bk.tgz" -C "$src" bridgex-server
+export FAKE_DB="$work/fake.db"; echo db > "$FAKE_DB"
+export BRIDGEX_DEPLOY_HEALTH_TRIES=1
+printf '#!/bin/sh\n[ -e "$CURL_BAD" ] && exit 0\necho ok\n' > "$shim/curl"; export CURL_BAD="$work/curl_bad"
+
+newbase; mkdir -p "$base/state" "$base/bin" "$base/releases/0.9.0"; cp "$src/bridgex-server" "$base/releases/0.9.0/bridgex-server"
+ln -s "$base/releases/0.9.0/bridgex-server" "$base/bin/bridgex-server"; cp "$FAKE_DB" "$base/state/bridgex.db"
+check "deploy with db exits 0" "$(run 1.0.0 "$work/bk.tgz")" 0
+ls "$base"/state/backups/pre-deploy-1.0.0-*.db >/dev/null 2>&1; check "pre-deploy backup written" "$?" 0
+
+# pruning keeps the 10 newest by mtime, not by name (1.9.x sorts after 1.10.0 lexically)
+newbase; mkdir -p "$base/state/backups" "$base/bin" "$base/releases/0.9.0"; cp "$src/bridgex-server" "$base/releases/0.9.0/bridgex-server"
+ln -s "$base/releases/0.9.0/bridgex-server" "$base/bin/bridgex-server"; cp "$FAKE_DB" "$base/state/bridgex.db"
+for k in 1 2 3 4 5 6 7 8 9 10 11 12; do
+  f="$base/state/backups/pre-deploy-1.9.$k-20200101T000000Z.db"; echo old > "$f"; touch -t "20200101$(printf '%02d' "$k")00" "$f"
+done
+check "deploy 1.10.0 with old backups" "$(run 1.10.0 "$work/bk.tgz")" 0
+ls "$base"/state/backups/pre-deploy-1.10.0-*.db >/dev/null 2>&1; check "new backup survives pruning" "$?" 0
+check "old backups pruned to 10" "$(find "$base/state/backups" -name 'pre-deploy-*.db' | wc -l | tr -d ' ')" 10
+check "oldest by mtime removed" "$([ -e "$base/state/backups/pre-deploy-1.9.1-20200101T000000Z.db" ] && echo kept || echo gone)" gone
+check "newest old kept" "$([ -e "$base/state/backups/pre-deploy-1.9.12-20200101T000000Z.db" ] && echo kept || echo gone)" kept
+
+newbase; mkdir -p "$base/state"; cp "$FAKE_DB" "$base/state/bridgex.db"
+check "backup failure aborts deploy" "$(FAKE_BACKUP_FAIL=1 run 1.0.0 "$work/bk.tgz")" 7
+check "link untouched after backup failure" "$([ -e "$base/bin/bridgex-server" ] && echo moved || echo none)" none
+
+newbase; mkdir -p "$base/state" "$base/bin" "$base/releases/0.9.0"; cp "$src/bridgex-server" "$base/releases/0.9.0/bridgex-server"
+ln -s "$base/releases/0.9.0/bridgex-server" "$base/bin/bridgex-server"; cp "$FAKE_DB" "$base/state/bridgex.db"
+: > "$CURL_BAD"
+check "unhealthy deploy exits 1" "$(run 1.0.1 "$work/bk.tgz")" 1
+check "previous symlink restored" "$(readlink "$base/bin/bridgex-server")" "$base/releases/0.9.0/bridgex-server"
+ls "$base"/state/backups/pre-deploy-1.0.1-*.db >/dev/null 2>&1; check "pre-deploy backup kept after rollback" "$?" 0
+grep -q 'backup kept' "$work/out"; check "operator told about backup" "$?" 0
+rm_curl() { find "$CURL_BAD" -delete; }; rm_curl
+
+# --- [state] dir from server.toml ---
+newbase; custom="$work/customstate$RANDOM"; mkdir -p "$custom"; cp "$FAKE_DB" "$custom/bridgex.db"
+printf '[state]\ndir = "%s"\n' "$custom" > "$base/server.toml"
+check "deploy with custom state dir" "$(run 1.4.0 "$work/bk.tgz")" 0
+ls "$custom"/backups/pre-deploy-1.4.0-*.db >/dev/null 2>&1; check "pre-deploy backup in configured dir" "$?" 0
+for bad in '../etc' '/var/lib/../etc' 'rel'; do
+  newbase; printf '[state]\ndir = "%s"\n' "$bad" > "$base/server.toml"
+  check "unsafe [state] dir rejected: $bad" "$(run 1.4.1 "$work/bk.tgz")" 2
+  check "nothing installed after rejection" "$([ -e "$base/releases/1.4.1" ] && echo yes || echo no)" no
+done
+
+# --- bridgex-rollback ---
+rb() { "$here/bridgex-rollback" "$1" >"$work/out" 2>&1; echo $?; }
+newbase; mkdir -p "$base/bin" "$base/releases/1.0.0" "$base/releases/1.1.0"
+cp "$src/bridgex-server" "$base/releases/1.0.0/"; cp "$src/bridgex-server" "$base/releases/1.1.0/"
+ln -s "$base/releases/1.1.0/bridgex-server" "$base/bin/bridgex-server"
+check "rollback bad tag" "$(rb '1.0.0;x')" 2
+check "rollback unknown tag" "$(rb 9.9.9)" 3
+check "rollback path-ish tag" "$(rb ../1.0.0)" 2
+: > "$SYSTEMCTL_LOG"
+check "rollback ok" "$(rb 1.0.0)" 0
+check "rollback symlink" "$(readlink "$base/bin/bridgex-server")" "$base/releases/1.0.0/bridgex-server"
+grep -q restart "$SYSTEMCTL_LOG"; check "rollback restarted unit" "$?" 0
+check "rollback to active is a no-op" "$(rb 1.0.0)" 0
+: > "$CURL_BAD"
+check "unhealthy rollback exits 1" "$(rb 1.1.0)" 1
+check "unhealthy rollback restores link" "$(readlink "$base/bin/bridgex-server")" "$base/releases/1.0.0/bridgex-server"
+rm_curl
+
 echo "$pass passed, $fail failed"
 [ "$fail" = 0 ]

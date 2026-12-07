@@ -1,0 +1,70 @@
+#!/bin/bash
+# Installed at /usr/local/sbin/bridgex-backup. Run by bridgex-backup.timer as the bridgex user
+# (also fine by hand: sudo -u bridgex bridgex-backup).
+#
+# Writes <state>/backups/bridgex-<UTC timestamp>.db with `bridgex-server backup` (SQLite snapshot,
+# safe while the server runs, mode 0600, never overwrites), verifies it with `restore-check`, then
+# keeps only the newest KEEP scheduled backups (default 14). Pre-deploy backups (pre-deploy-*.db,
+# written by bridgex-deploy) are never touched here.
+#
+# The state dir is `[state] dir` from the config (default /var/lib/bridgex). Environment: BRIDGEX_BACKUP_KEEP
+# (default 14), BRIDGEX_STATE_DIR,
+# BRIDGEX_CONFIG (default /opt/bridgex/server.toml), BRIDGEX_BIN (default /opt/bridgex/bin/bridgex-server).
+# The state dir, config and binary overrides are only honoured when BRIDGEX_BACKUP_TEST=1 (tests).
+set -euo pipefail
+
+STATE=/var/lib/bridgex
+CONF=/opt/bridgex/server.toml
+BIN=/opt/bridgex/bin/bridgex-server
+
+# Read `dir` from the [state] section of the server config (plain grep/sed, never eval). Prints the
+# path; prints nothing when the section or key is absent. Returns 1 (message on stderr) when the
+# value is unsafe: it must be absolute, without ".." components, backslashes or control characters.
+state_dir_from_config() {
+  local conf="$1" v
+  [ -r "$conf" ] || return 0
+  v="$(sed -n '/^[[:space:]]*\[state\][[:space:]]*$/,/^[[:space:]]*\[/{s/^[[:space:]]*dir[[:space:]]*=[[:space:]]*"\([^"]*\)"[[:space:]]*\(#.*\)\{0,1\}$/\1/p;}' "$conf" | head -n1)"
+  [ -n "$v" ] || return 0
+  if [[ "$v" != /* || "$v" =~ [[:cntrl:]] || "$v" == *\\* || "/$v/" == */../* ]]; then
+    echo "refusing unsafe [state] dir in $conf" >&2
+    return 1
+  fi
+  printf '%s\n' "$v"
+}
+if [ "${BRIDGEX_BACKUP_TEST:-}" = 1 ]; then
+  CONF="${BRIDGEX_CONFIG:-$CONF}"; BIN="${BRIDGEX_BIN:-$BIN}"
+fi
+if [ "${BRIDGEX_BACKUP_TEST:-}" = 1 ] && [ -n "${BRIDGEX_STATE_DIR:-}" ]; then
+  STATE="$BRIDGEX_STATE_DIR"
+else
+  cfg_state="$(state_dir_from_config "$CONF")" || exit 2
+  STATE="${cfg_state:-$STATE}"
+fi
+KEEP="${BRIDGEX_BACKUP_KEEP:-14}"
+[[ "$KEEP" =~ ^[0-9]+$ ]] && [ "$KEEP" -ge 1 ] || { echo "BRIDGEX_BACKUP_KEEP must be an integer >= 1" >&2; exit 2; }
+
+[ -f "$STATE/bridgex.db" ] || { echo "no database at $STATE/bridgex.db; nothing to back up" >&2; exit 3; }
+dir="$STATE/backups"
+umask 077
+mkdir -p "$dir"
+chmod 700 "$dir"
+
+dest="$dir/bridgex-$(date -u +%Y%m%dT%H%M%SZ).db"
+"$BIN" backup "$dest" --config "$CONF" || { echo "backup failed" >&2; exit 4; }
+"$BIN" restore-check "$dest" --config "$CONF" >/dev/null || {
+  echo "backup $dest failed verification; removing it" >&2
+  find "$dest" -maxdepth 0 -type f -delete
+  exit 5
+}
+echo "backup ok: $dest"
+
+# Retention: timestamps sort lexicographically; glob expansion is sorted.
+shopt -s nullglob
+files=("$dir"/bridgex-????????T??????Z.db)
+excess=$(( ${#files[@]} - KEEP ))
+if [ "$excess" -gt 0 ]; then
+  for f in "${files[@]:0:excess}"; do
+    find "$f" -maxdepth 0 -type f -delete
+    echo "pruned $f"
+  done
+fi

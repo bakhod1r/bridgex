@@ -56,6 +56,7 @@ if [ -z "$BINARY" ]; then
   name="bridgex-${arch}-unknown-linux-musl.tar.gz"
   if [ "$VERSION" = latest ]; then base="https://github.com/$REPO/releases/latest/download"; else base="https://github.com/$REPO/releases/download/$VERSION"; fi
   echo "downloading $name ($VERSION)"
+  # shellcheck disable=SC2015  # both curls failing or the first failing both mean "download failed"
   curl -fsSL "$base/$name" -o "$tmp/$name" && curl -fsSL "$base/SHA256SUMS" -o "$tmp/SHA256SUMS" || die "download failed (no release yet? use --binary)"
   # Verify the SHA256SUMS signature (key embedded above). Bad signature is fatal.
   if [ -n "$BRIDGEX_MINISIGN_PUBKEY" ]; then
@@ -144,7 +145,14 @@ RestartSec=2
 LimitNOFILE=65536
 TimeoutStopSec=40
 UMask=0077
+# The console database (SQLite, WAL: bridgex.db, -wal, -shm, pre-migration .bak copies and backups/)
+# lives in /var/lib/bridgex. StateDirectory= makes exactly that directory writable (0700, owned by
+# the service user) while ProtectSystem=strict keeps the rest of the filesystem read-only. If you
+# point state.dir elsewhere, add ReadWritePaths=<dir> via `systemctl edit bridgex` (and, for
+# bridgex-backup.service, reset ConditionPathExists= and set it to <dir>/bridgex.db plus
+# ReadWritePaths=<dir>); do not loosen anything else.
 StateDirectory=bridgex
+StateDirectoryMode=0700
 
 # Hardening: the server only needs to bind sockets and read its config and TLS files.
 NoNewPrivileges=yes
@@ -180,8 +188,28 @@ WantedBy=multi-user.target
 # END-UNIT
 UNIT
   fi
+  # Scheduled database backups (checkout installs only; the files are not in the release archive).
+  # The script and units are installed always; the timer is enabled only when the config has [state].
+  BACKUP_TIMER=0
+  if [ -f "$HERE/../deploy/bridgex-backup" ] && [ -f "$HERE/../deploy/systemd/bridgex-backup.service" ] && [ -f "$HERE/../deploy/systemd/bridgex-backup.timer" ]; then
+    install -m 755 -o root -g root "$HERE/../deploy/bridgex-backup" /usr/local/sbin/bridgex-backup
+    sed "s#/opt/bridgex#$PREFIX#g" "$HERE/../deploy/systemd/bridgex-backup.service" > /etc/systemd/system/bridgex-backup.service
+    install -m 644 "$HERE/../deploy/systemd/bridgex-backup.timer" /etc/systemd/system/bridgex-backup.timer
+    BACKUP_TIMER=1
+  else
+    echo "note: backup script/units not found next to this installer (not a checkout); skipping scheduled backups" >&2
+  fi
   systemctl daemon-reload
   systemctl enable bridgex >/dev/null 2>&1
+  if [ "$BACKUP_TIMER" -eq 1 ]; then
+    if grep -Eq '^[[:space:]]*\[state\][[:space:]]*$' "$CONF"; then
+      systemctl enable --now bridgex-backup.timer >/dev/null 2>&1
+      echo "daily database backups enabled (bridgex-backup.timer)"
+    else
+      echo "note: no [state] section in $CONF, so no database exists yet; backup timer installed but not enabled."
+      echo "      After adding [state] and restarting: systemctl enable --now bridgex-backup.timer"
+    fi
+  fi
   systemctl restart bridgex
   ok=0; for _ in $(seq 1 20); do [ "$(curl -s -m2 http://127.0.0.1:9090/healthz 2>/dev/null || true)" = ok ] && ok=1 && break; sleep 1; done
   [ "$ok" -eq 1 ] || { journalctl -u bridgex -n 20 --no-pager >&2; die "server did not become healthy"; }
