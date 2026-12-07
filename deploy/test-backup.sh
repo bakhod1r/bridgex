@@ -86,7 +86,13 @@ grep -q '^StateDirectory=bridgex$' "$here/systemd/bridgex-backup.service"; check
 grep -q '^OnCalendar=' "$here/systemd/bridgex-backup.timer"; check "timer has a schedule" "$?" 0
 grep -q '^Persistent=true$' "$here/systemd/bridgex-backup.timer"; check "timer persistent" "$?" 0
 if command -v systemd-analyze >/dev/null 2>&1; then
-  systemd-analyze verify "$here/systemd/bridgex-backup.service" "$here/systemd/bridgex-backup.timer" >/dev/null 2>&1
+  # Verify copies whose ExecStart is a real binary and without User=/Group=: a CI runner has
+  # neither /usr/local/sbin/bridgex-backup nor a bridgex user, which newer systemd treats as errors.
+  vdir="$work/verify"; mkdir -p "$vdir"
+  sed -e 's#^ExecStart=.*#ExecStart=/bin/true#' -e '/^User=/d' -e '/^Group=/d' \
+    "$here/systemd/bridgex-backup.service" > "$vdir/bridgex-backup.service"
+  cp "$here/systemd/bridgex-backup.timer" "$vdir/bridgex-backup.timer"
+  systemd-analyze verify "$vdir/bridgex-backup.service" "$vdir/bridgex-backup.timer" >/dev/null 2>&1
   check "systemd-analyze verify" "$?" 0
 fi
 
