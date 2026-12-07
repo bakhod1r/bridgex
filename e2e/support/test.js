@@ -5,6 +5,7 @@ const { superAdmin, createUser } = require('./api');
 
 const PAGES = [
   { hash: 'overview', title: 'Overview', nav: 'Overview' },
+  { hash: 'stats', title: 'Statistics', nav: 'Statistics' },
   { hash: 'tunnels', title: 'Tunnels', nav: 'Tunnels' },
   { hash: 'activity', title: 'Activity', nav: 'Activity' },
   { hash: 'users', title: 'Users', nav: 'Users' },

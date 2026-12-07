@@ -539,6 +539,36 @@ impl Access {
             .await
     }
 
+    /// Suspends `user_key` for an abuse rule and kicks their live tunnels now. The second value
+    /// is the number of tunnels kicked.
+    pub async fn suspend_for_rule(
+        &self,
+        actor: &str,
+        user_key: &str,
+        until: Option<i64>,
+        now: i64,
+        details: serde_json::Value,
+    ) -> Result<(users::Suspension, usize), StoreError> {
+        let (actor, uk) = (actor.to_owned(), user_key.to_owned());
+        let uk2 = uk.clone();
+        let res = self
+            .mutate(move |c, k, _| users::suspend_by_rule(c, k, &actor, now, &uk2, until, details))
+            .await?;
+        let kicked = if res == users::Suspension::Done {
+            self.registry.kick_user(&uk, "suspended by an abuse rule")
+        } else {
+            0
+        };
+        Ok((res, kicked))
+    }
+
+    /// Appends one audit row (rule flags) without touching the snapshots.
+    pub async fn audit(&self, row: crate::store::admin::AuditRow) -> Result<(), StoreError> {
+        self.db
+            .run(move |c, k| crate::store::admin::audit_row(c, k, &row))
+            .await
+    }
+
     pub async fn set_role(
         &self,
         actor: &str,

@@ -403,7 +403,68 @@ pub fn block(
     )
 }
 
-/// `blocked` to `active`.
+/// What [`suspend_by_rule`] found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Suspension {
+    /// The user is now suspended.
+    Done,
+    /// No `users` row (e.g. a tokens.toml user that never registered).
+    NoUser,
+    /// Admins are never suspended automatically.
+    Admin,
+    /// Already suspended (not yet expired), blocked, pending or rejected: nothing to do.
+    NotActive(UserStatus),
+}
+
+/// Suspends an active user until `until` (`None`: until an admin lifts it) and audits
+/// `user.suspend`, atomically. Idempotent: anything but an active user (or one whose earlier
+/// suspension ran out) is left alone. Admins are refused.
+pub fn suspend_by_rule(
+    conn: &mut Connection,
+    key: Option<&AuditKey>,
+    actor: &str,
+    ts: i64,
+    user_key: &str,
+    until: Option<i64>,
+    details: serde_json::Value,
+) -> Result<Suspension, StoreError> {
+    let t = tx(conn)?;
+    let r: Option<(i64, String, String, Option<i64>)> = t
+        .query_row(
+            "SELECT id, status, role, suspended_until FROM users WHERE user_key = ?1",
+            [user_key],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .optional()?;
+    let Some((id, status, role, was_until)) = r else {
+        return Ok(Suspension::NoUser);
+    };
+    if role == "admin" {
+        return Ok(Suspension::Admin);
+    }
+    let cur = UserStatus::parse(&status).ok_or_else(|| StoreError::Invalid("bad status".into()))?;
+    let lapsed = cur == UserStatus::Suspended && was_until.is_some_and(|u| u <= ts);
+    if cur != UserStatus::Active && !lapsed {
+        return Ok(Suspension::NotActive(cur));
+    }
+    t.execute(
+        "UPDATE users SET status='suspended', suspended_until=?2, status_reason=?3 WHERE id=?1",
+        params![id, until, "abuse rule"],
+    )?;
+    let mut d = details;
+    d["from"] = serde_json::json!(status);
+    d["to"] = serde_json::json!("suspended");
+    d["until"] = serde_json::json!(until);
+    append(
+        &t,
+        key,
+        &row(actor, ts, "user.suspend", format!("user:{user_key}"), d),
+    )?;
+    t.commit()?;
+    Ok(Suspension::Done)
+}
+
+/// `blocked` or `suspended` to `active`.
 pub fn unblock(
     conn: &mut Connection,
     key: Option<&AuditKey>,
@@ -417,7 +478,7 @@ pub fn unblock(
         actor,
         ts,
         user_key,
-        &[UserStatus::Blocked],
+        &[UserStatus::Blocked, UserStatus::Suspended],
         UserStatus::Active,
         None,
         "user.unblock",

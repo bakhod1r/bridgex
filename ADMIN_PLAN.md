@@ -1,6 +1,6 @@
 # bridgex admin console — implementation plan
 
-Status: 2026-12-07. A0-A10 built (deviations and open items are noted per phase: abuse rules engine, role editing and the 4-stream SSE cap are not built). Owner decisions below are fixed; this file turns them into phases.
+Status: 2026-12-07. A0-A10 built (deviations and open items are noted per phase: only the 4-stream SSE cap is not built). Separate Statistics page (`admin-ui/pages/stats.js`, route `#/stats`, e2e `08-statistics.spec.js`, UNVERIFIED: not run), `docs/admin.html`, `docs/privacy.html` and `CHANGELOG.md` written 2026-12-07; Overview keeps its charts. Abuse rules engine (`abuse.rs`, `store/rules.rs`, migration 0006 with disabled default rules, `/rules` writes, `rule` SSE event, Setup page editor), `PUT /roles/{role}` (admin only, audited) and `bridgex-server prune-audit --older-than <days> [--dry-run]` (checkpoint in `meta`, `audit.pruned` row, `verify` still passes) are built; see the notes under A7 and A10. UNVERIFIED in this pass: full `cargo test --workspace`, clippy and the Playwright e2e (the build disk filled up); `cargo test --lib` and `--test admin_stats|admin_api` passed. Owner decisions below are fixed; this file turns them into phases.
 Supersedes these ROADMAP.md verdicts: "SQLite / any database" (Not doing), "Reserved
 subdomains + usage in SQLite" (Rejected), "Admin web dashboard" (Not doing), and absorbs
 G-2.2 (reserved names, bans), G-2.3 (audit log, per-user usage) and G-4.5 (admin API).
@@ -1094,8 +1094,14 @@ mutating routes asserts exactly one new audit row each; token plaintext only in 
 response (search all other responses and DB).
 
 ### A7 — Statistics API, SSE, anomalies, rules engine
-Status: DONE except the rules engine (`abuse.rs`, rule writes, rule actions) and the 4-per-session
-stream cap. Built: `/stats/overview`, `/tunnels/history`, `/system`, `/anomalies`, `/roles`,
+Status: DONE except the 4-per-session stream cap. Rules engine built later: `abuse.rs` runs every 60 s;
+rule writes are `POST /rules`, `PATCH|PUT /rules/{id}` (PUT needs every field), `DELETE /rules/{id}` (`manage_setup`,
+CSRF, audit `rule.create|update|delete`); hits write `rule.flag` / `user.suspend` / `ip.block` rows as
+`system:rule:<name>` and a `rule` SSE event on the `stats` topic; `GET /rules` adds `abuse_recent_hits`. Deviations:
+flags are not repeated for one rule+subject within max(window, 10 min); admins are flagged, never suspended;
+loopback prefixes are never blocked; `block_ip` blocks the stored prefix (/24 or /48) with scope `public`;
+`unblock` also lifts a suspension. `PUT /roles/{role}` is admin-only (stricter than `manage_users`), refuses `admin`
+and `pause`, audits `role.permission`. Built: `/stats/overview`, `/tunnels/history`, `/system`, `/anomalies`, `/roles`,
 `/rules` (read-only), `/stream`, the `bytes_per_day` budget, the pause-expiry audit row
 (`tunnel.resume`, actor `system`, `reason: pause_expired`), migration not needed (rollups
 already hold the 24-bucket latency histogram). Tests: `tests/admin_stats.rs`, unit tests in
@@ -1152,7 +1158,11 @@ no overwrite, integrity_check, schema version, audit chain + anchor), the existi
 newer-schema refusal (tested), `deploy/bridgex-backup` + `bridgex-backup.{service,timer}` (daily, keep 14), pre-deploy backup
 and symlink rollback in `deploy/bridgex-deploy`, `deploy/bridgex-rollback <tag>`, harnesses `deploy/test-deploy.sh` and
 `deploy/test-backup.sh`, `StateDirectory=bridgex` + `StateDirectoryMode=0700` in the unit, README "Admin console" runbook,
-completed `config/server.example.toml`, a `deploy-scripts` CI job. Not built: `prune-audit`, `docs/admin.html`,
+completed `config/server.example.toml`, a `deploy-scripts` CI job. `prune-audit` is built as a top-level
+subcommand: `bridgex-server prune-audit --older-than <days> [--dry-run] [--config|--state-dir] [--audit-key-file]`
+(no default; the flag is required). It verifies the chain, removes the leading run of rows older than the cutoff (the newest
+row always stays), stores a checkpoint (`audit_prune_id|hash|mac` in `meta`, MAC'd when keyed) that `verify_chain`
+starts from, appends `audit.pruned`, re-verifies and rolls back on failure. No API endpoint (CLI only, as planned). Not built: `docs/admin.html`,
 `docs/privacy.html`, lychee link check, CHANGELOG, compose volume changes, `systemd-analyze verify` as a hard CI gate.
 Tasks: systemd unit (§15), `install-server.sh` and `deploy/bridgex-deploy` (db check + backup),
 docker compose volume, `config/server.example.toml` + `server.docker.toml` commented blocks,

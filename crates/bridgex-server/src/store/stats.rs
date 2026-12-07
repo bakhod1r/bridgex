@@ -485,5 +485,6 @@ pub fn audit_status(c: &Connection) -> Result<Value, StoreError> {
         "anchor_id": anchor,
         "anchor_current": anchor.unwrap_or(0) == last.unwrap_or(0),
         "keyed": keyed,
+        "pruned_through_id": meta_i64(c, "audit_prune_id")?,
     }))
 }

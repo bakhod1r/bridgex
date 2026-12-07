@@ -1,6 +1,7 @@
 //! bridgex tunnel server: control channel, HTTP routing, pairing, limits, shutdown.
 #![forbid(unsafe_code)]
 
+mod abuse;
 mod admin;
 mod admin_web;
 pub mod auth;
@@ -303,6 +304,9 @@ pub async fn start_with_clock(
     }
     sh.tracker.spawn(sweep_limiter(Arc::clone(&sh)));
     sh.tracker.spawn(sweep_pauses(Arc::clone(&sh)));
+    if sh.access.is_some() {
+        sh.tracker.spawn(abuse::run(Arc::clone(&sh)));
+    }
     sh.tracker.spawn(control_accept(control, Arc::clone(&sh)));
     sh.tracker
         .spawn(public_http::accept_loop(http, Arc::clone(&sh), None));
@@ -424,6 +428,16 @@ impl RunningServer {
     /// Registration gate and admin mutations; `None` without `[state]`.
     pub fn access(&self) -> Option<&Arc<gate::Access>> {
         self.sh.access.as_ref()
+    }
+
+    /// Runs the abuse rules once as of `now_ms` (the engine's own loop does this every 60 s)
+    /// and returns the hits that acted. Test hook.
+    #[doc(hidden)]
+    pub async fn evaluate_abuse_rules(
+        &self,
+        now_ms: i64,
+    ) -> Result<Vec<abuse::RuleHit>, store::StoreError> {
+        abuse::evaluate(&self.sh, now_ms).await
     }
 
     /// Live tunnels (list, get, kick).

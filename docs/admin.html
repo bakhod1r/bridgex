@@ -1,0 +1,301 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>bridgex admin console: setup, roles, audit and abuse rules</title>
+<meta name="description" content="How to enable and operate the bridgex admin console: sign-in methods, roles and permissions, audit log, abuse rules and backups.">
+<meta name="color-scheme" content="light dark">
+<link rel="icon" type="image/png" href="assets/favicon.png">
+<link rel="apple-touch-icon" href="assets/apple-touch-icon.png">
+<link rel="canonical" href="https://bakhod1r.github.io/bridgex/admin.html">
+<meta property="og:type" content="website">
+<meta property="og:title" content="bridgex admin console: setup, roles, audit and abuse rules">
+<meta property="og:description" content="How to enable and operate the bridgex admin console: sign-in methods, roles and permissions, audit log, abuse rules and backups.">
+<meta property="og:image" content="https://bakhod1r.github.io/bridgex/assets/social-preview.png">
+<meta name="twitter:card" content="summary_large_image">
+<style>
+  /* Tokens: brand navy / cyan / orange from the logo. Text pairs checked for >= 4.5:1. */
+  :root {
+    --bg: #f8fafc; --surface: #ffffff; --surface-2: #eef2f7; --fg: #0b1b3a; --muted: #475569;
+    --line: #d5dde8; --accent: #c2410c; --on-accent: #ffffff; --accent-soft: #fff1e8;
+    --link: #0b5cab; --cyan: #0e7490; --ok: #15803d; --code-bg: #0b1b3a; --code-fg: #e6edf7; --code-dim: #8da2c0;
+    --ring: #0b5cab; --radius: 12px;
+    --font: ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+    --mono: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, "Liberation Mono", monospace;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #070d1c; --surface: #0e1730; --surface-2: #14203f; --fg: #eaf0fb; --muted: #9fb0cb;
+      --line: #223256; --accent: #f97316; --on-accent: #1a0d02; --accent-soft: #2a1608;
+      --link: #7cc0ff; --cyan: #5ee0f5; --ok: #4ade80; --code-bg: #050a16; --code-fg: #e6edf7; --code-dim: #7d92b4;
+      --ring: #7cc0ff;
+    }
+  }
+  *, *::before, *::after { box-sizing: border-box; }
+  html { scroll-behavior: smooth; -webkit-text-size-adjust: 100%; }
+  @media (prefers-reduced-motion: reduce) { html { scroll-behavior: auto; } * { transition: none !important; animation: none !important; } }
+  body { margin: 0; background: var(--bg); color: var(--fg); font: 16px/1.65 var(--font); }
+  img, svg { max-width: 100%; }
+  a { color: var(--link); text-underline-offset: 3px; }
+  a:hover { text-decoration-thickness: 2px; }
+  :focus-visible { outline: 3px solid var(--ring); outline-offset: 2px; border-radius: 6px; }
+  .skip { position: absolute; left: -999px; top: 8px; background: var(--surface); color: var(--fg); padding: 8px 14px; border-radius: 8px; z-index: 20; border: 1px solid var(--line); }
+  .skip:focus { left: 8px; }
+  .wrap { width: min(1080px, 100% - 40px); margin-inline: auto; }
+
+  /* header */
+  header.top { position: sticky; top: 0; z-index: 10; background: color-mix(in srgb, var(--bg) 88%, transparent); backdrop-filter: blur(10px); border-bottom: 1px solid var(--line); }
+  .bar { display: flex; align-items: center; justify-content: space-between; gap: 16px; min-height: 60px; }
+  .brand { display: flex; align-items: center; gap: 10px; font-weight: 700; letter-spacing: -.01em; color: var(--fg); text-decoration: none; font-size: 1.1rem; }
+  .brand img { width: 30px; height: 30px; }
+  nav ul { list-style: none; display: flex; gap: 4px; margin: 0; padding: 0; align-items: center; }
+  nav a { display: inline-flex; align-items: center; min-height: 44px; padding: 0 12px; color: var(--muted); text-decoration: none; border-radius: 8px; font-size: .95rem; }
+  nav a:hover { color: var(--fg); background: var(--surface-2); }
+  nav a.gh { color: var(--fg); border: 1px solid var(--line); }
+  @media (max-width: 640px) { nav li.opt { display: none; } }
+
+  /* hero */
+  .hero { padding: 72px 0 56px; text-align: center; }
+  .logo { display: block; margin: 0 auto 18px; width: min(220px, 56vw); height: auto; }
+  h1 { font-size: clamp(2rem, 5.2vw, 3.4rem); line-height: 1.1; letter-spacing: -.03em; margin: 0 auto 16px; max-width: 18ch; text-wrap: balance; }
+  h1 .x { color: var(--accent); }
+  .lead { font-size: clamp(1.05rem, 2.2vw, 1.25rem); color: var(--muted); max-width: 56ch; margin: 0 auto 28px; text-wrap: pretty; }
+  .cta { display: flex; flex-wrap: wrap; gap: 12px; justify-content: center; margin-bottom: 40px; }
+  .btn { display: inline-flex; align-items: center; gap: 8px; min-height: 46px; padding: 0 20px; border-radius: 10px; font-weight: 600; text-decoration: none; border: 1px solid var(--line); color: var(--fg); background: var(--surface); transition: background .16s, border-color .16s, transform .16s; cursor: pointer; font-size: 1rem; }
+  .btn:hover { background: var(--surface-2); border-color: var(--muted); }
+  .btn.primary { background: var(--accent); color: var(--on-accent); border-color: var(--accent); }
+  .btn.primary:hover { filter: brightness(1.08); }
+  .btn svg { width: 18px; height: 18px; }
+
+  /* install box */
+  .install { max-width: 720px; margin: 0 auto; text-align: left; background: var(--code-bg); border: 1px solid var(--line); border-radius: var(--radius); overflow: hidden; }
+  .tabs { display: flex; gap: 2px; padding: 8px 8px 0; border-bottom: 1px solid #1c2a4a; overflow-x: auto; }
+  .tabs button { font: inherit; font-size: .9rem; min-height: 40px; padding: 0 14px; background: none; border: 0; color: var(--code-dim); cursor: pointer; border-radius: 8px 8px 0 0; white-space: nowrap; }
+  .tabs button[aria-selected="true"] { color: var(--code-fg); background: #12204a; box-shadow: inset 0 -2px 0 var(--accent); }
+  .tabs button:hover { color: var(--code-fg); }
+  .panel { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 16px 16px 16px 20px; }
+  .panel[hidden] { display: none; }
+  .panel pre { margin: 0; overflow-x: auto; color: var(--code-fg); font: 14.5px/1.7 var(--mono); flex: 1; }
+  .panel .p { color: var(--code-dim); user-select: none; }
+  .copy { flex: none; min-width: 44px; min-height: 44px; display: inline-flex; align-items: center; justify-content: center; gap: 6px; padding: 0 12px; background: #12204a; color: var(--code-fg); border: 1px solid #243665; border-radius: 8px; font: inherit; font-size: .85rem; cursor: pointer; transition: background .16s; }
+  .copy:hover { background: #1b2d63; }
+  .copy svg { width: 16px; height: 16px; }
+  .copy[data-done="true"] { color: #4ade80; border-color: #1f6f3d; }
+  .note { color: var(--muted); font-size: .9rem; margin: 14px auto 0; max-width: 720px; text-align: left; }
+
+  /* sections */
+  section { padding: 64px 0; border-top: 1px solid var(--line); }
+  h2 { font-size: clamp(1.5rem, 3.2vw, 2rem); letter-spacing: -.02em; margin: 0 0 8px; line-height: 1.2; }
+  .sub { color: var(--muted); margin: 0 0 32px; max-width: 60ch; }
+  section[id], .hero[id] { scroll-margin-top: 72px; }
+  .steps2 { margin: 18px 0 0; padding-left: 1.3rem; display: grid; gap: 14px; }
+  .steps2 li { padding-left: 6px; }
+  .steps2 li pre.block { margin: 10px 0; }
+  .shots { display: grid; gap: 16px; grid-template-columns: repeat(2, 1fr); margin-top: 20px; }
+  @media (max-width: 700px) { .shots { grid-template-columns: 1fr; } }
+  .shots figure { margin: 0; background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius); overflow: hidden; }
+  .shots img, .tour img { display: block; width: 100%; height: auto; }
+  .shots figcaption { padding: 10px 14px; color: var(--muted); font-size: .9rem; border-top: 1px solid var(--line); }
+  .tour { margin: 22px 0 0; border: 1px solid var(--line); border-radius: var(--radius); overflow: hidden; background: var(--surface); }
+  .badge-dev { display: inline-block; margin-left: 8px; padding: 2px 10px; border-radius: 99px; border: 1px solid var(--line); color: var(--muted); font: 600 .72rem/1.6 var(--mono, monospace); letter-spacing: .06em; text-transform: uppercase; vertical-align: middle; }
+  .grid { display: grid; gap: 16px; grid-template-columns: repeat(3, 1fr); }
+  @media (max-width: 900px) { .grid { grid-template-columns: repeat(2, 1fr); } }
+  @media (max-width: 560px) { .grid { grid-template-columns: 1fr; } }
+  .card { background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius); padding: 20px; }
+  .card h3 { margin: 12px 0 6px; font-size: 1.05rem; letter-spacing: -.01em; }
+  .card p { margin: 0; color: var(--muted); font-size: .96rem; }
+  .ico { width: 40px; height: 40px; border-radius: 10px; display: grid; place-items: center; background: var(--accent-soft); color: var(--accent); }
+  .ico svg { width: 22px; height: 22px; }
+
+  /* flow diagram */
+  .flow { background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius); padding: 24px; }
+  .flow svg { width: 100%; height: auto; display: block; }
+  .flow text { font-family: var(--font); fill: var(--fg); font-size: 14px; }
+  .flow .dim { fill: var(--muted); font-size: 12px; }
+  .flow .box { fill: var(--surface-2); stroke: var(--line); }
+  .flow .line { stroke: var(--muted); stroke-width: 2; fill: none; }
+  .flow .tun { stroke: var(--cyan); stroke-width: 3; fill: none; stroke-dasharray: 6 5; }
+  .steps { margin: 24px 0 0; padding: 0; list-style: none; display: grid; gap: 12px; counter-reset: s; }
+  .steps li { counter-increment: s; display: grid; grid-template-columns: 34px 1fr; gap: 12px; align-items: start; color: var(--muted); }
+  .steps li::before { content: counter(s); display: grid; place-items: center; width: 30px; height: 30px; border-radius: 50%; background: var(--accent-soft); color: var(--accent); font-weight: 700; font-size: .9rem; }
+  .steps b { color: var(--fg); }
+
+  /* code / tables */
+  pre.block { background: var(--code-bg); color: var(--code-fg); border: 1px solid var(--line); border-radius: var(--radius); padding: 16px 20px; overflow-x: auto; font: 14px/1.7 var(--mono); margin: 0 0 16px; }
+  pre.block .c { color: var(--code-dim); }
+  code { font-family: var(--mono); font-size: .9em; background: var(--surface-2); padding: 1px 6px; border-radius: 5px; }
+  .two { display: grid; gap: 24px; grid-template-columns: 1fr 1fr; align-items: start; }
+  @media (max-width: 800px) { .two { grid-template-columns: 1fr; } }
+  .tablewrap { overflow-x: auto; border: 1px solid var(--line); border-radius: var(--radius); background: var(--surface); }
+  table { border-collapse: collapse; width: 100%; font-size: .95rem; min-width: 360px; }
+  th, td { text-align: left; padding: 10px 14px; border-bottom: 1px solid var(--line); }
+  th { color: var(--muted); font-weight: 600; font-size: .85rem; letter-spacing: .02em; text-transform: uppercase; }
+  tr:last-child td { border-bottom: 0; }
+
+  footer { border-top: 1px solid var(--line); padding: 32px 0 48px; color: var(--muted); font-size: .92rem; }
+  footer .row { display: flex; flex-wrap: wrap; gap: 12px 24px; justify-content: space-between; align-items: center; }
+  footer ul { list-style: none; display: flex; gap: 20px; margin: 0; padding: 0; flex-wrap: wrap; }
+
+  .doc { padding: 40px 0 24px; }
+  .doc h1 { max-width: none; text-align: left; font-size: clamp(1.8rem, 4.4vw, 2.6rem); margin: 0 0 10px; }
+  .doc .lead { margin: 0 0 24px; text-align: left; max-width: 68ch; }
+  .doc section { padding: 36px 0; }
+  .doc h2 { margin-top: 0; }
+  .doc h3 { margin: 22px 0 6px; font-size: 1.1rem; }
+  .doc p, .doc li { max-width: 72ch; }
+  .doc ul.l { padding-left: 1.3rem; display: grid; gap: 6px; }
+  .toc { display: flex; flex-wrap: wrap; gap: 6px 14px; padding: 0; margin: 0 0 8px; list-style: none; }
+  .toc a { display: inline-flex; align-items: center; min-height: 44px; }
+  .callout { border: 1px solid var(--line); border-left: 4px solid var(--accent); background: var(--surface); border-radius: var(--radius); padding: 12px 16px; margin: 16px 0; max-width: 72ch; }
+  .callout p { margin: 0; }
+  td code, th code { white-space: nowrap; }
+</style>
+</head>
+<body>
+<a class="skip" href="#main">Skip to content</a>
+<header class="top">
+  <div class="wrap bar">
+    <a class="brand" href="index.html"><img src="assets/favicon.png" alt="" width="30" height="30">bridgex</a>
+    <nav aria-label="Primary">
+      <ul>
+        <li class="opt"><a href="index.html#features">Features</a></li>
+        <li class="opt"><a href="index.html#console">Console</a></li>
+        <li class="opt"><a href="admin.html" aria-current="page">Admin docs</a></li>
+        <li class="opt"><a href="privacy.html">Privacy</a></li>
+        <li><a class="gh" href="https://github.com/bakhod1r/bridgex">GitHub</a></li>
+      </ul>
+    </nav>
+  </div>
+</header>
+<main id="main" class="doc"><div class="wrap">
+<h1>Admin console</h1>
+<p class="lead">The admin console is a web UI and JSON API served by <code>bridgex-server</code> itself. It shows live tunnels, users, traffic statistics and an audit log, and lets operators approve users, set quotas, block abusers and edit role permissions. It is off by default; without a <code>[state]</code> section the server behaves like a plain tunnel server.</p>
+<ul class="toc" aria-label="On this page">
+  <li><a href="#enable">Enable it</a></li><li><a href="#login">Sign-in</a></li><li><a href="#roles">Roles</a></li><li><a href="#audit">Audit log</a></li><li><a href="#abuse">Abuse rules</a></li><li><a href="#backups">Backups</a></li><li><a href="#security">Security</a></li>
+</ul>
+
+<section id="enable">
+<h2>Enable it</h2>
+<p>The console needs a state directory (SQLite database) and at least one sign-in method. Put it on its own registrable domain, or at least a host that tunnels cannot take; a subdomain of the tunnel domain is refused.</p>
+<pre class="block"><span class="c"># server.toml</span>
+[state]
+dir = "/var/lib/bridgex"
+audit_key_file = "/opt/bridgex/audit.key"        <span class="c"># 0600, 32+ bytes: HMAC-keys the audit chain</span>
+
+[admin]
+enabled = true
+host = "console.example.net"
+local_login = true
+super_admin_password_hash_file = "/opt/bridgex/super_admin.phc"   <span class="c"># 0600</span></pre>
+<p>Create the password hash with <code>printf '%s' 'temporary-password' | bridgex-server hash-password</code>. The super admin must change that password at first sign-in. Open <code>https://&lt;host&gt;/admin/</code> behind TLS (for example through your nginx edge; the SSE stream needs <code>proxy_buffering off</code> and a long <code>proxy_read_timeout</code>).</p>
+<div class="tablewrap"><table>
+<thead><tr><th>Key</th><th>Default</th><th>Meaning</th></tr></thead>
+<tbody>
+<tr><td><code>[state] dir</code></td><td>required</td><td>Database at <code>&lt;dir&gt;/bridgex.db</code>; mode 0600, directory 0700.</td></tr>
+<tr><td><code>[state] event_queue</code></td><td>8192</td><td>Bounded request-event queue; events are dropped and counted when full, never blocking tunnels.</td></tr>
+<tr><td><code>[admin] session_idle_mins</code> / <code>session_max_hours</code></td><td>30 / 12</td><td>Idle and absolute session lifetime.</td></tr>
+<tr><td><code>[admin] login_per_min</code> / <code>login_global_per_min</code></td><td>10 / 60</td><td>Sign-in rate limits per address and overall.</td></tr>
+<tr><td><code>[admin] sse_max_clients</code></td><td>32</td><td>Concurrent live-update streams.</td></tr>
+<tr><td><code>[retention]</code></td><td>see <a href="privacy.html#retention">Privacy</a></td><td>How long request logs, rollups and tunnel history are kept.</td></tr>
+<tr><td><code>[request_log] ip_mode</code></td><td><code>truncated</code></td><td><code>truncated</code>, <code>full</code> or <code>none</code> for stored client addresses.</td></tr>
+</tbody></table></div>
+<p style="margin-top:14px">The full key list is in the <a href="https://github.com/bakhod1r/bridgex#configuration-reference-serverstoml">README configuration reference</a>.</p>
+</section>
+
+<section id="login">
+<h2>Sign-in methods</h2>
+<ul class="l">
+<li><b>Local</b>: <code>local_login = true</code> enables the built-in <code>super</code> account (argon2id hash from <code>super_admin_password_hash_file</code>). With <code>local_users = true</code> the super admin can create more local users. Failed sign-ins back off per account, are rate limited per address, and are written to the audit log.</li>
+<li><b>GitHub</b>: OAuth web flow with PKCE. Set <code>github_client_id</code>, <code>github_client_secret_file</code> and list allowed logins in <code>admin_users</code>.</li>
+<li><b>Google</b>: OpenID Connect with PKCE, state and nonce. Set <code>google_client_id</code>, <code>google_client_secret_file</code> and <code>admin_emails</code>; <code>google_hd</code> optionally restricts the hosted domain.</li>
+</ul>
+<p>Sessions use a <code>__Host-</code> prefixed, <code>HttpOnly</code>, <code>Secure</code>, <code>SameSite=Strict</code> cookie and a CSRF token on every write. Only a hash of the session id is stored. With <code>[registration] mode = "approval"</code>, new tunnel users land in a pending queue until an admin approves them.</p>
+</section>
+
+<section id="roles">
+<h2>Roles and permissions</h2>
+<p>Every console user has a role: <code>admin</code>, <code>member</code> or <code>viewer</code>. Permissions are checked by the server on every request; hiding a button in the UI is only a convenience.</p>
+<div class="tablewrap"><table>
+<thead><tr><th>Permission</th><th>Grants</th><th>Default roles</th></tr></thead>
+<tbody>
+<tr><td><code>view_dashboard</code></td><td>Overview, Statistics, anomalies, system info</td><td>member, viewer</td></tr>
+<tr><td><code>view_tunnels</code></td><td>Live tunnels and tunnel history</td><td>member, viewer</td></tr>
+<tr><td><code>view_activity</code></td><td>Request activity feed</td><td>member</td></tr>
+<tr><td><code>kick</code></td><td>Disconnect a tunnel</td><td>none (admin only by default)</td></tr>
+<tr><td><code>pause</code></td><td>Pause and resume a tunnel</td><td>admin only, always</td></tr>
+<tr><td><code>manage_users</code></td><td>Users, tokens, quotas, approvals, roles page</td><td>none (admin only by default)</td></tr>
+<tr><td><code>view_audit</code></td><td>Audit log and chain verification</td><td>none (admin only by default)</td></tr>
+<tr><td><code>manage_setup</code></td><td>Reserved names, IP blocks, abuse rules, setup</td><td>none (admin only by default)</td></tr>
+</tbody></table></div>
+<p style="margin-top:14px">The <code>admin</code> role always has everything. An admin edits the <code>member</code> and <code>viewer</code> rows on the Roles page, or over the API with <code>PUT /admin/api/roles/{role}</code> and a body like <code>{"permissions": ["view_dashboard", "view_tunnels", "kick"]}</code>. <code>pause</code> and the admin row cannot be changed. Each change is audited as <code>role.permission</code> and applies on the next request.</p>
+</section>
+
+<section id="audit">
+<h2>Audit log</h2>
+<p>Every console write (approvals, blocks, quota changes, role edits, rule changes, kicks, sign-in failures) appends a row with time, actor, action, target, details and a truncated address. Rows are hash-chained and the database refuses updates and deletes; with <code>audit_key_file</code> the chain is HMAC-SHA256, so someone with write access to the database file cannot forge it. The Audit page shows the chain status, and <code>GET /admin/api/audit/verify</code> re-checks it.</p>
+<p>The audit log is never pruned automatically. To drop old rows deliberately:</p>
+<pre class="block">bridgex-server prune-audit --older-than 365 --dry-run --config /opt/bridgex/server.toml
+bridgex-server prune-audit --older-than 365 --config /opt/bridgex/server.toml</pre>
+<p><code>--older-than &lt;days&gt;</code> is mandatory. The command verifies the chain first and refuses a broken one, deletes the leading run of rows older than the cutoff (the newest row always stays), stores a checkpoint so verification keeps passing, and appends an <code>audit.pruned</code> row. Take a backup first; pruned rows are gone. Use <code>--state-dir</code> and <code>--audit-key-file</code> instead of <code>--config</code> if you prefer.</p>
+</section>
+
+<section id="abuse">
+<h2>Abuse rules</h2>
+<p>The Setup page edits rules that the server evaluates every minute, away from the tunnel hot path. A rule is a metric over a window, a threshold and an action. Five example rules ship <b>disabled</b>; review and enable what you want.</p>
+<div class="tablewrap"><table>
+<thead><tr><th>Metric</th><th>Measures</th></tr></thead>
+<tbody>
+<tr><td><code>requests_per_min</code></td><td>Requests per minute per user</td></tr>
+<tr><td><code>error_5xx_ratio</code></td><td>Share of a user's responses that are 5xx (use <code>min_volume</code> to ignore tiny samples)</td></tr>
+<tr><td><code>bytes_per_hour</code></td><td>Traffic per hour per user</td></tr>
+<tr><td><code>distinct_ips_per_min</code></td><td>Distinct client addresses per minute (needs request logging with addresses)</td></tr>
+<tr><td><code>auth_failures_per_ip_10m</code></td><td>Failed console sign-ins per address prefix in 10 minutes</td></tr>
+</tbody></table></div>
+<div class="tablewrap" style="margin-top:16px"><table>
+<thead><tr><th>Action</th><th>Effect</th></tr></thead>
+<tbody>
+<tr><td><code>flag</code></td><td>Audit entry and an anomaly finding; nothing is blocked</td></tr>
+<tr><td><code>suspend_user</code></td><td>Sets the user to <code>suspended</code> for <code>action_secs</code> and ends their tunnels</td></tr>
+<tr><td><code>block_ip</code></td><td>Adds an IP block with an expiry (<code>action_secs</code>)</td></tr>
+</tbody></table></div>
+<p style="margin-top:14px">The engine acts as <code>system:rule:&lt;name&gt;</code>, never repeats an action on a subject that is already suspended or blocked, never suspends admins and never blocks loopback. Rule changes are audited and require <code>manage_setup</code>. Besides rules, admins can block users and address ranges by hand, and set per-user quotas (tunnels, requests per minute, bytes per day).</p>
+</section>
+
+<section id="backups">
+<h2>Backups</h2>
+<ul class="l">
+<li><b>Backup now</b>: <code>bridgex-server backup &lt;dest-file&gt; --config /opt/bridgex/server.toml</code> takes a consistent online snapshot (mode 0600, never overwrites, verified before it reports success).</li>
+<li><b>Verify</b>: <code>bridgex-server restore-check &lt;file&gt; --config /opt/bridgex/server.toml</code> runs an integrity check, checks the schema version and verifies the audit chain.</li>
+<li><b>Daily</b>: install <code>deploy/bridgex-backup</code> plus the <code>bridgex-backup.service</code> and <code>.timer</code> units; it keeps the newest 14 backups.</li>
+<li><b>Deploys</b>: <code>bridgex-deploy</code> takes a pre-deploy backup and rolls back the binary if the health check fails; <code>bridgex-rollback &lt;tag&gt;</code> switches to an installed release. Rolling back across a schema change means restoring the matching backup first.</li>
+</ul>
+<p>Backups hold user records, token hashes and the audit log. Treat them like the database and copy them off the host. The README has the full runbook, including restore steps.</p>
+</section>
+
+<section id="security">
+<h2>Security notes</h2>
+<ul class="l">
+<li>Serve the console on its own registrable domain, behind TLS. Serving it on the tunnel apex is allowed but widens the blast radius of a malicious tunnel.</li>
+<li>Secret files (OAuth secrets, password hash, audit key) must be mode 0600; the server refuses weaker modes.</li>
+<li>Set <code>audit_key_file</code> and ship the audit anchor log lines off the host so history cannot be rewritten quietly.</li>
+<li>The console ships with a strict CSP, no inline scripts, no third-party requests and a <code>no-store</code> shell. Admin requests are audited, not written to the request log.</li>
+<li>Only metadata is recorded: never request or response bodies, <code>Authorization</code> or <code>Cookie</code> headers, or query strings. See <a href="privacy.html">Privacy</a>.</li>
+<li>Keep the Prometheus and admin bearer-token endpoints on loopback; they are separate from the console.</li>
+</ul>
+</section>
+</div></main>
+<footer>
+  <div class="wrap row">
+    <span>MIT licensed. &copy; bridgex contributors.</span>
+    <ul>
+      <li><a href="index.html">Home</a></li>
+      <li><a href="admin.html">Admin console docs</a></li>
+      <li><a href="privacy.html">Privacy</a></li>
+      <li><a href="https://github.com/bakhod1r/bridgex">Source</a></li>
+      <li><a href="https://github.com/bakhod1r/bridgex/security/advisories/new">Report a vulnerability</a></li>
+    </ul>
+  </div>
+</footer>
+</body>
+</html>

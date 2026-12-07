@@ -95,7 +95,7 @@ test.describe('role matrix', () => {
     const u = await readyUser('viewer');
     await signInReady(page, u.username, u.password);
     const nav = page.getByRole('navigation', { name: 'Console' });
-    await expect(nav.getByRole('link')).toHaveText(['Overview', 'Tunnels']);
+    await expect(nav.getByRole('link')).toHaveText(['Overview', 'Statistics', 'Tunnels']);
     await page.goto('/admin/#/tunnels');
     await expect(page.getByRole('heading', { name: 'Tunnels', level: 1 })).toBeVisible();
     await expect(page.getByRole('row').nth(1)).toBeVisible();
@@ -113,7 +113,7 @@ test.describe('role matrix', () => {
     await expect(page.getByRole('heading', { name: 'Tunnels', level: 1 })).toBeVisible();
     await expect(page.getByRole('row').nth(1)).toBeVisible();
     await expect(page.getByRole('button', { name: /^(Kick|Pause|Resume)/ })).toHaveCount(0);
-    await expect(page.getByRole('navigation', { name: 'Console' }).getByRole('link')).toHaveText(['Overview', 'Tunnels', 'Activity']);
+    await expect(page.getByRole('navigation', { name: 'Console' }).getByRole('link')).toHaveText(['Overview', 'Statistics', 'Tunnels', 'Activity']);
   });
 
   test('an admin sees every page', async ({ page, problems }) => {

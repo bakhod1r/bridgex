@@ -559,11 +559,33 @@ async fn new_routes_enforce_session_and_permission() {
     for p in ["/stats/summary", "/stats/top"] {
         assert_eq!(get(&e, p, &sessions[0].1).await.code(), "forbidden", "{p}");
     }
-    // Writes to the read-only listings stay unavailable.
-    let admin = &sessions[0].1;
-    for (m, p) in [("POST", "/rules"), ("PUT", "/roles/member")] {
-        let r = call(&e, m, p, admin, Some(json!({}))).await;
-        assert_eq!(r.status, 501, "{m} {p}: {}", r.raw);
+    // Writes: the permission is checked before the body (an empty body is a 400 for admins).
+    let routes = [
+        ("POST", "/rules", "manage_setup"),
+        ("PUT", "/rules/1", "manage_setup"),
+        ("PATCH", "/rules/1", "manage_setup"),
+        ("DELETE", "/rules/1", "manage_setup"),
+        ("PUT", "/roles/viewer", "manage_users"),
+    ];
+    for (m, p, perm) in routes {
+        let r = raw_call(&e, m, &format!("/admin/api{p}"), &[], Some("{}")).await;
+        assert_eq!(
+            (r.status, r.code()),
+            (401, "unauthorized"),
+            "{m} {p} anonymous"
+        );
+        for (role, who) in &sessions {
+            let r = call(&e, m, p, who, Some(json!({}))).await;
+            if role_has(role, perm) {
+                assert!(
+                    r.status != 403 && r.status != 501,
+                    "{role} {m} {p}: {}",
+                    r.raw
+                );
+            } else {
+                assert_eq!((r.status, r.code()), (403, "forbidden"), "{role} {m} {p}");
+            }
+        }
     }
 }
 
@@ -907,7 +929,7 @@ async fn system_reports_health_without_paths_or_secrets() {
 }
 
 #[tokio::test]
-async fn roles_and_rules_are_read_only_views() {
+async fn roles_and_rules_views() {
     let e = env(|_| {}).await;
     let admin = e.plant("local:boss", "admin");
     e.plant("local:m", "member");
@@ -958,7 +980,11 @@ async fn roles_and_rules_are_read_only_views() {
         (q[0]["user"].as_str(), q[0]["bytes_per_day"].as_i64()),
         (Some("github:zed"), Some(1_000_000))
     );
-    assert_eq!(r.json["abuse_engine"], "not_running");
+    assert_eq!(r.json["abuse_engine"], "running");
+    let rules = r.json["abuse_rules"].as_array().unwrap();
+    assert!(rules.len() >= 5, "shipped defaults");
+    assert!(rules.iter().all(|x| x["enabled"] == false), "all disabled");
+    assert_eq!(r.json["abuse_recent_hits"], json!([]));
 }
 
 // ------------------------------------------------------------------ anomalies
@@ -1690,4 +1716,750 @@ async fn new_responses_never_carry_secrets() {
             );
         }
     }
+}
+
+// ------------------------------------------------------------------ role permission edits
+
+#[tokio::test]
+async fn role_permissions_are_edited_by_admins_only_and_audited() {
+    let e = env(|_| {}).await;
+    let admin = e.plant("local:boss", "admin");
+    let member = e.plant("local:m", "member");
+    let viewer = e.plant("local:v", "viewer");
+    // Viewers cannot reach it; a member holding manage_users still cannot (admin only).
+    let r = call(
+        &e,
+        "PUT",
+        "/roles/viewer",
+        &viewer,
+        Some(json!({"permissions": []})),
+    )
+    .await;
+    assert_eq!(r.code(), "forbidden");
+    e.grant_member(&["view_dashboard", "manage_users"]);
+    refused(
+        &e,
+        "PUT",
+        "/roles/viewer",
+        &member,
+        Some(json!({"permissions": ["view_dashboard"]})),
+        403,
+        "protected",
+    )
+    .await;
+    // The admin role is immutable; pause is admin only; junk is refused; nothing is written.
+    for (role, body, want, code) in [
+        ("admin", json!({"permissions": []}), 403, "protected"),
+        (
+            "member",
+            json!({"permissions": ["pause"]}),
+            400,
+            "validation",
+        ),
+        ("member", json!({"permissions": ["fly"]}), 400, "validation"),
+        ("member", json!({"permissions": "kick"}), 400, "bad_request"),
+        (
+            "member",
+            json!({"permissions": [], "x": 1}),
+            400,
+            "bad_request",
+        ),
+        ("member", json!({}), 400, "bad_request"),
+        ("owner", json!({"permissions": []}), 404, "not_found"),
+    ] {
+        refused(
+            &e,
+            "PUT",
+            &format!("/roles/{role}"),
+            &admin,
+            Some(body),
+            want,
+            code,
+        )
+        .await;
+    }
+    // CSRF and Origin are enforced like every other write.
+    let r = raw_call(
+        &e,
+        "PUT",
+        "/admin/api/roles/member",
+        &[
+            ("Cookie", format!("{SESSION}={}", admin.sid)),
+            ("Origin", ORIGIN.to_owned()),
+            ("Content-Type", "application/json".to_owned()),
+        ],
+        Some(r#"{"permissions":["kick"]}"#),
+    )
+    .await;
+    assert_eq!((r.status, r.code()), (403, "csrf"), "{}", r.raw);
+
+    // A real change: one audit row with {from,to}; it takes effect at once; duplicates collapse.
+    let r = mutate(
+        &e,
+        "PUT",
+        "/roles/member",
+        &admin,
+        Some(json!({"permissions": ["view_dashboard", "kick", "kick"]})),
+        200,
+        1,
+    )
+    .await;
+    assert_eq!(r.json["permissions"], json!(["view_dashboard", "kick"]));
+    assert_eq!(r.json["changed"], true);
+    let d: String = e
+        .sql(|c| {
+            c.query_row(
+                "SELECT details || '|' || target FROM audit_log WHERE action = 'role.permission'",
+                [],
+                |r| r.get(0),
+            )
+        })
+        .await;
+    assert!(
+        d.contains("\"from\"") && d.contains("\"to\"") && d.ends_with("role:member"),
+        "{d}"
+    );
+    assert_eq!(
+        get(&e, "/tunnels", &member).await.code(),
+        "forbidden",
+        "view_tunnels is gone"
+    );
+    assert_eq!(get(&e, "/system", &member).await.status, 200);
+    let r = get(&e, "/roles", &admin).await;
+    let m = r.json["roles"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|x| x["role"] == "member")
+        .unwrap()
+        .clone();
+    assert_eq!(m["permissions"], json!(["view_dashboard", "kick"]));
+    // Same set again: accepted, nothing written.
+    let r = mutate(
+        &e,
+        "PUT",
+        "/roles/member",
+        &admin,
+        Some(json!({"permissions": ["kick", "view_dashboard"]})),
+        200,
+        0,
+    )
+    .await;
+    assert_eq!(r.json["changed"], false);
+    // An admin can empty a role, but is never locked out themselves.
+    mutate(
+        &e,
+        "PUT",
+        "/roles/viewer",
+        &admin,
+        Some(json!({"permissions": []})),
+        200,
+        1,
+    )
+    .await;
+    assert_eq!(get(&e, "/system", &viewer).await.code(), "forbidden");
+    assert_eq!(get(&e, "/roles", &admin).await.status, 200);
+    assert_eq!(
+        get(&e, "/roles", &admin).await.json["roles"][0]["permissions"]
+            .as_array()
+            .unwrap()
+            .len(),
+        8
+    );
+}
+
+// ------------------------------------------------------------------ abuse rules
+
+fn rule_body(name: &str) -> Value {
+    json!({"name": name, "metric": "requests_per_min", "threshold": 600, "window_secs": 60,
+           "action": "flag"})
+}
+
+#[tokio::test]
+async fn rules_crud_is_permissioned_csrf_protected_and_audited() {
+    let e = env(|_| {}).await;
+    let admin = e.plant("local:boss", "admin");
+    let member = e.plant("local:m", "member");
+    e.grant_member(&["view_dashboard", "manage_setup"]);
+
+    // CSRF is required for writes.
+    let r = raw_call(
+        &e,
+        "POST",
+        "/admin/api/rules",
+        &[
+            ("Cookie", format!("{SESSION}={}", admin.sid)),
+            ("Origin", ORIGIN.to_owned()),
+            ("Content-Type", "application/json".to_owned()),
+        ],
+        Some(&rule_body("x").to_string()),
+    )
+    .await;
+    assert_eq!((r.status, r.code()), (403, "csrf"), "{}", r.raw);
+
+    let r = mutate(
+        &e,
+        "POST",
+        "/rules",
+        &admin,
+        Some(rule_body("mine")),
+        201,
+        1,
+    )
+    .await;
+    let id = r.json["id"].as_i64().unwrap();
+    assert_eq!(
+        (r.json["enabled"].clone(), r.json["name"].clone()),
+        (json!(false), json!("mine"))
+    );
+    let (action, actor, target): (String, String, String) = e
+        .sql(|c| {
+            c.query_row(
+                "SELECT action, actor, target FROM audit_log WHERE action = 'rule.create'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+        })
+        .await;
+    assert_eq!(
+        (action.as_str(), actor.as_str(), target.as_str()),
+        ("rule.create", "admin:local:boss", "rule:mine")
+    );
+    refused(
+        &e,
+        "POST",
+        "/rules",
+        &admin,
+        Some(rule_body("mine")),
+        409,
+        "conflict",
+    )
+    .await;
+
+    // Validation: each of these is refused and writes nothing.
+    let with = |k: &str, v: Value| {
+        let mut b = rule_body("other");
+        b[k] = v;
+        b
+    };
+    for (body, why) in [
+        (
+            with("action", json!("block_ip")),
+            "block_ip needs the per-ip metric",
+        ),
+        (
+            with("metric", json!("auth_failures_per_ip_10m")),
+            "ok metric",
+        ),
+        (with("threshold", json!(0)), "threshold"),
+        (with("window_secs", json!(5)), "window"),
+        (with("metric", json!("nope")), "metric"),
+        (with("action", json!("shutdown")), "action"),
+        (with("name", json!("Bad Name")), "name"),
+        (with("action_secs", json!(600)), "flag has no duration"),
+        (with("min_volume", json!(-1)), "volume"),
+        (with("extra", json!(1)), "unknown field"),
+    ] {
+        if why == "ok metric" {
+            continue;
+        }
+        let r = call(&e, "POST", "/rules", &admin, Some(body)).await;
+        assert_eq!(r.status, 400, "{why}: {}", r.raw);
+    }
+    let r = call(
+        &e,
+        "POST",
+        "/rules",
+        &admin,
+        Some(
+            json!({"name": "ratio", "metric": "error_5xx_ratio", "threshold": 1.5,
+                    "window_secs": 60, "action": "flag"}),
+        ),
+    )
+    .await;
+    assert_eq!(r.status, 400, "{}", r.raw);
+
+    // A member holding manage_setup may manage rules; a member without it may not.
+    mutate(
+        &e,
+        "PATCH",
+        &format!("/rules/{id}"),
+        &member,
+        Some(json!({"enabled": true})),
+        200,
+        1,
+    )
+    .await;
+    e.grant_member(&["view_dashboard"]);
+    refused(
+        &e,
+        "PATCH",
+        &format!("/rules/{id}"),
+        &member,
+        Some(json!({"enabled": false})),
+        403,
+        "forbidden",
+    )
+    .await;
+    let r = get(&e, "/rules", &member).await;
+    assert_eq!(r.code(), "forbidden");
+
+    // PATCH changes only what is given, audits {from,to}, and a no-op writes nothing.
+    let r = mutate(
+        &e,
+        "PATCH",
+        &format!("/rules/{id}"),
+        &admin,
+        Some(json!({"threshold": 900.5, "action": "suspend_user", "action_secs": 300})),
+        200,
+        1,
+    )
+    .await;
+    assert_eq!(
+        (r.json["threshold"].clone(), r.json["action"].clone()),
+        (json!(900.5), json!("suspend_user"))
+    );
+    assert_eq!(r.json["enabled"], true, "untouched field kept");
+    mutate(
+        &e,
+        "PATCH",
+        &format!("/rules/{id}"),
+        &admin,
+        Some(json!({"threshold": 900.5})),
+        200,
+        0,
+    )
+    .await;
+    let r = mutate(
+        &e,
+        "PATCH",
+        &format!("/rules/{id}"),
+        &admin,
+        Some(json!({"action": "flag", "action_secs": null})),
+        200,
+        1,
+    )
+    .await;
+    assert!(r.json["action_secs"].is_null());
+    refused(
+        &e,
+        "PATCH",
+        &format!("/rules/{id}"),
+        &admin,
+        Some(json!({})),
+        400,
+        "validation",
+    )
+    .await;
+    refused(
+        &e,
+        "PATCH",
+        &format!("/rules/{id}"),
+        &admin,
+        Some(json!({"action": "block_ip"})),
+        400,
+        "validation",
+    )
+    .await;
+    refused(
+        &e,
+        "PATCH",
+        "/rules/999999",
+        &admin,
+        Some(json!({"enabled": true})),
+        404,
+        "not_found",
+    )
+    .await;
+    refused(
+        &e,
+        "PATCH",
+        "/rules/abc",
+        &admin,
+        Some(json!({"enabled": true})),
+        400,
+        "validation",
+    )
+    .await;
+    // PUT replaces: every field is required.
+    refused(
+        &e,
+        "PUT",
+        &format!("/rules/{id}"),
+        &admin,
+        Some(rule_body("mine")),
+        400,
+        "validation",
+    )
+    .await;
+    let mut full = rule_body("renamed");
+    full["enabled"] = json!(false);
+    full["min_volume"] = json!(5);
+    full["action_secs"] = Value::Null;
+    let r = mutate(
+        &e,
+        "PUT",
+        &format!("/rules/{id}"),
+        &admin,
+        Some(full),
+        200,
+        1,
+    )
+    .await;
+    assert_eq!(
+        (r.json["name"].clone(), r.json["min_volume"].clone()),
+        (json!("renamed"), json!(5))
+    );
+    let (d, t): (String, String) = e
+        .sql(|c| {
+            c.query_row(
+                "SELECT details, target FROM audit_log WHERE action = 'rule.update' ORDER BY id DESC LIMIT 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+        })
+        .await;
+    assert!(
+        d.contains("\"from\"")
+            && d.contains("mine")
+            && d.contains("renamed")
+            && t == "rule:renamed",
+        "{d} {t}"
+    );
+
+    // Delete.
+    mutate(&e, "DELETE", &format!("/rules/{id}"), &admin, None, 200, 1).await;
+    refused(
+        &e,
+        "DELETE",
+        &format!("/rules/{id}"),
+        &admin,
+        None,
+        404,
+        "not_found",
+    )
+    .await;
+    let r = get(&e, "/rules", &admin).await;
+    assert!(r.json["abuse_rules"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|x| x["name"] != "renamed"));
+}
+
+fn hit_rows<'a>(e: &'a Env, action: &'static str) -> impl std::future::Future<Output = i64> + 'a {
+    e.sql(move |c| {
+        c.query_row(
+            "SELECT COUNT(*) FROM audit_log WHERE action = ?1 AND actor LIKE 'system:rule:%'",
+            [action],
+            |r| r.get(0),
+        )
+    })
+}
+
+async fn make_rule(e: &Env, who: &Sess, body: Value) -> i64 {
+    let r = call(e, "POST", "/rules", who, Some(body)).await;
+    assert_eq!(r.status, 201, "{}", r.raw);
+    r.json["id"].as_i64().unwrap()
+}
+
+fn busy(e: &Env, user: &str, requests: i64) {
+    e.put(
+        "usage_minute",
+        &Row {
+            slot: cur_min(),
+            user,
+            host: "h.test.local",
+            requests,
+            s5xx: 0,
+            s4xx: 0,
+            bytes: (0, 0),
+        },
+    );
+}
+
+async fn status_of(e: &Env, user: &'static str) -> (String, Option<i64>) {
+    e.sql(move |c| {
+        c.query_row(
+            "SELECT status, suspended_until FROM users WHERE user_key = ?1",
+            [user],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+    })
+    .await
+}
+
+#[tokio::test]
+async fn abuse_rule_suspends_kicks_audits_streams_and_is_idempotent() {
+    let e = env(|c| c.admin.sse_tick_secs = 1).await;
+    let boss = e.plant("local:boss", "admin");
+    e.add_user(
+        "github:busy",
+        UserStatus::Active,
+        bridgex_server::Role::Viewer,
+    )
+    .await;
+    e.add_user(
+        "github:root",
+        UserStatus::Active,
+        bridgex_server::Role::Admin,
+    )
+    .await;
+    let tok = e
+        .server
+        .access()
+        .unwrap()
+        .create_token("admin:test", "github:busy", "laptop")
+        .await
+        .unwrap();
+    let backend = spawn_http_hello().await;
+    let (c, o) = open(e.control, Some("busy"), &tok.plaintext).await.unwrap();
+    let _fwd = forward_loop(c, o, backend);
+    assert_eq!(e.server.registry().list().len(), 1);
+
+    busy(&e, "github:busy", 1200);
+    busy(&e, "github:root", 1200);
+    let mut body = rule_body("rpm-suspend");
+    body["action"] = json!("suspend_user");
+    body["action_secs"] = json!(3600);
+    let id = make_rule(&e, &boss, body).await;
+    let now = now_ms();
+
+    // Disabled by default: nothing happens.
+    assert!(e.server.evaluate_abuse_rules(now).await.unwrap().is_empty());
+    assert_eq!(status_of(&e, "github:busy").await.0, "active");
+
+    let mut st = stream(&e, Some(&boss), "?topics=stats").await;
+    assert!(st.until("event: hello", 5).await, "{}", st.body);
+    let r = call(
+        &e,
+        "PATCH",
+        &format!("/rules/{id}"),
+        &boss,
+        Some(json!({"enabled": true})),
+    )
+    .await;
+    assert_eq!(r.status, 200, "{}", r.raw);
+
+    let hits = e.server.evaluate_abuse_rules(now).await.unwrap();
+    let mut by: Vec<_> = hits
+        .iter()
+        .map(|h| (h.subject.as_str(), h.outcome))
+        .collect();
+    by.sort_unstable();
+    // The admin is flagged, never suspended.
+    assert_eq!(
+        by,
+        [("github:busy", "suspended"), ("github:root", "flagged")]
+    );
+    let (s, until) = status_of(&e, "github:busy").await;
+    assert_eq!(s, "suspended");
+    let until = until.unwrap();
+    assert!((until - (now + 3_600_000)).abs() < 5, "{until}");
+    assert_eq!(status_of(&e, "github:root").await.0, "active");
+    wait_for("tunnel kick", || async {
+        e.server.registry().list().is_empty()
+    })
+    .await;
+    let (actor, target): (String, String) = e
+        .sql(|c| {
+            c.query_row(
+                "SELECT actor, target FROM audit_log WHERE action = 'user.suspend'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+        })
+        .await;
+    assert_eq!(
+        (actor.as_str(), target.as_str()),
+        ("system:rule:rpm-suspend", "user:github:busy")
+    );
+    assert_eq!(hit_rows(&e, "rule.flag").await, 1);
+    assert!(st.until("event: rule", 5).await, "{}", st.body);
+    assert!(
+        st.body.contains("github:busy") && st.body.contains("suspended"),
+        "{}",
+        st.body
+    );
+    // A suspended user cannot open a tunnel while it lasts.
+    assert!(open(e.control, Some("again"), &tok.plaintext)
+        .await
+        .is_err());
+
+    // Idempotent: nothing repeats while the user is suspended and the flag is cooling down.
+    assert!(e
+        .server
+        .evaluate_abuse_rules(now + 1000)
+        .await
+        .unwrap()
+        .is_empty());
+    assert_eq!(hit_rows(&e, "user.suspend").await, 1);
+    assert_eq!(hit_rows(&e, "rule.flag").await, 1);
+
+    // The listing carries the recent hits.
+    let r = get(&e, "/rules", &boss).await;
+    let hits = r.json["abuse_recent_hits"].as_array().unwrap();
+    assert_eq!(hits.len(), 2, "{}", r.raw);
+    assert!(hits
+        .iter()
+        .any(|h| h["action"] == "user.suspend" && h["rule"] == "rpm-suspend"));
+
+    // The suspension runs out by itself.
+    let store = Store::open(&e.state_dir()).unwrap();
+    store
+        .writer_connection()
+        .unwrap()
+        .execute(
+            "UPDATE users SET suspended_until = 1 WHERE user_key = 'github:busy'",
+            [],
+        )
+        .unwrap();
+    e.server.access().unwrap().reload().await.unwrap();
+    assert!(open(e.control, Some("again"), &tok.plaintext).await.is_ok());
+}
+
+#[tokio::test]
+async fn abuse_rules_flag_once_per_cooldown_and_block_ips_with_expiry() {
+    let e = env(|_| {}).await;
+    let boss = e.plant("local:boss", "admin");
+    e.add_user(
+        "github:noisy",
+        UserStatus::Active,
+        bridgex_server::Role::Viewer,
+    )
+    .await;
+    busy(&e, "github:noisy", 1200);
+    let mut flag = rule_body("flagger");
+    flag["enabled"] = json!(true);
+    make_rule(&e, &boss, flag).await;
+    let now = now_ms();
+    let hits = e.server.evaluate_abuse_rules(now).await.unwrap();
+    assert_eq!(
+        (hits.len(), hits[0].outcome, hits[0].action),
+        (1, "flagged", "flag")
+    );
+    assert!((hits[0].value - 1200.0).abs() < 1e-6, "{}", hits[0].value);
+    assert!(
+        e.server
+            .evaluate_abuse_rules(now + 60_000)
+            .await
+            .unwrap()
+            .is_empty(),
+        "cooldown"
+    );
+    assert_eq!(
+        e.server
+            .evaluate_abuse_rules(now + 11 * 60_000)
+            .await
+            .unwrap()
+            .len(),
+        0,
+        "no data left in that window"
+    );
+    assert_eq!(hit_rows(&e, "rule.flag").await, 1);
+    assert_eq!(
+        status_of(&e, "github:noisy").await.0,
+        "active",
+        "flag changes nothing"
+    );
+
+    // 5xx ratio and the volume floor.
+    e.put(
+        "usage_minute",
+        &Row {
+            slot: cur_min(),
+            user: "github:flaky",
+            host: "h.test.local",
+            requests: 40,
+            s5xx: 40,
+            s4xx: 0,
+            bytes: (0, 0),
+        },
+    );
+    let mut ratio = json!({"name": "ratio", "metric": "error_5xx_ratio", "threshold": 0.5,
+                           "window_secs": 60, "min_volume": 50, "action": "flag", "enabled": true});
+    let rid = make_rule(&e, &boss, ratio.clone()).await;
+    assert!(e
+        .server
+        .evaluate_abuse_rules(now)
+        .await
+        .unwrap()
+        .iter()
+        .all(|h| h.rule != "ratio"));
+    ratio["min_volume"] = json!(40);
+    let r = call(
+        &e,
+        "PATCH",
+        &format!("/rules/{rid}"),
+        &boss,
+        Some(json!({"min_volume": 40})),
+    )
+    .await;
+    assert_eq!(r.status, 200, "{}", r.raw);
+    let hits = e.server.evaluate_abuse_rules(now).await.unwrap();
+    assert!(
+        hits.iter()
+            .any(|h| h.rule == "ratio" && h.subject == "github:flaky"),
+        "{hits:?}"
+    );
+
+    // block_ip: failed console sign-ins from one prefix; loopback is never blocked.
+    e.audit_rows("login_failed", "198.51.100.0", 5);
+    e.audit_rows("login_failed", "127.0.0.0", 5);
+    let r = call(
+        &e,
+        "POST",
+        "/rules",
+        &boss,
+        Some(json!({"name": "brute", "metric": "auth_failures_per_ip_10m", "threshold": 5,
+                    "window_secs": 600, "action": "block_ip", "action_secs": 3600, "enabled": true})),
+    )
+    .await;
+    assert_eq!(r.status, 201, "{}", r.raw);
+    let now = now_ms();
+    let hits: Vec<_> = e
+        .server
+        .evaluate_abuse_rules(now)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|h| h.rule == "brute")
+        .collect();
+    assert_eq!(hits.len(), 1, "{hits:?}");
+    assert_eq!(
+        (hits[0].subject.as_str(), hits[0].outcome),
+        ("198.51.100.0", "blocked")
+    );
+    let (cidr, scope, by, exp): (String, String, String, Option<i64>) = e
+        .sql(|c| {
+            c.query_row(
+                "SELECT cidr, scope, created_by, expires_at FROM ip_blocks",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+        })
+        .await;
+    assert_eq!(
+        (cidr.as_str(), scope.as_str(), by.as_str()),
+        ("198.51.100.0/24", "public", "system:rule:brute")
+    );
+    assert!((exp.unwrap() - (now + 3_600_000)).abs() < 5);
+    let access = e.server.access().unwrap();
+    assert!(access.ip_blocked(
+        "198.51.100.77".parse().unwrap(),
+        bridgex_server::store::users::BlockScope::Public
+    ));
+    assert!(!access.ip_blocked(
+        "127.0.0.5".parse().unwrap(),
+        bridgex_server::store::users::BlockScope::Public
+    ));
+    // Idempotent while the block stands.
+    assert!(e
+        .server
+        .evaluate_abuse_rules(now + 1000)
+        .await
+        .unwrap()
+        .iter()
+        .all(|h| h.rule != "brute"));
+    assert_eq!(hit_rows(&e, "ip.block").await, 1);
 }

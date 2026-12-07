@@ -271,25 +271,15 @@ impl AdminAuth {
                         }))
                     })?
                     .collect::<Result<Vec<_>, _>>()?;
-                let mut st = c.prepare(
-                    "SELECT id, name, enabled, metric, threshold, window_secs, min_volume, action, action_secs \
-                     FROM abuse_rules ORDER BY id LIMIT ?1",
-                )?;
-                let abuse = st
-                    .query_map([MAX_LISTED], |r| {
-                        Ok(json!({
-                            "id": r.get::<_, i64>(0)?, "name": r.get::<_, String>(1)?,
-                            "enabled": r.get::<_, i64>(2)? != 0, "metric": r.get::<_, String>(3)?,
-                            "threshold": r.get::<_, f64>(4)?, "window_secs": r.get::<_, i64>(5)?,
-                            "min_volume": r.get::<_, i64>(6)?, "action": r.get::<_, String>(7)?,
-                            "action_secs": r.get::<_, Option<i64>>(8)?,
-                        }))
-                    })?
-                    .collect::<Result<Vec<_>, _>>()?;
-                Ok((quotas, abuse))
+                let abuse = crate::store::rules::list(c)?
+                    .iter()
+                    .map(crate::store::rules::Rule::to_json)
+                    .collect::<Vec<_>>();
+                let hits = crate::store::rules::recent_hits(c, 50)?;
+                Ok((quotas, abuse, hits))
             })
             .await;
-        let (quotas, abuse) = match res {
+        let (quotas, abuse, hits) = match res {
             Ok(x) => x,
             Err(e) => return store_err(e),
         };
@@ -312,7 +302,10 @@ impl AdminAuth {
                 "bytes_per_day": "per UTC day, bytes in both directions, charged when a public connection ends; 0 or unset is unlimited; over budget: 429 with Retry-After until midnight UTC",
             },
             "abuse_rules": abuse,
-            "abuse_engine": "not_running",
+            "abuse_engine": "running",
+            "abuse_metrics": crate::store::rules::Metric::ALL.map(crate::store::rules::Metric::as_str),
+            "abuse_actions": ["flag", "suspend_user", "block_ip"],
+            "abuse_recent_hits": hits,
         }))
     }
 }

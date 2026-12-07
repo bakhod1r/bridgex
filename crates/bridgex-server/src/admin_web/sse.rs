@@ -306,6 +306,7 @@ async fn drive(
         return Stop::Session;
     };
     let mut tunnels = sh.console.tunnels.subscribe();
+    let mut rules = sh.console.rules.subscribe();
     let mut live = sh.console.live.as_ref().map(broadcast::Sender::subscribe);
     let tick_every = Duration::from_secs(u64::from(sh.cfg.admin.sse_tick_secs));
     let mut tick = tokio::time::interval(tick_every);
@@ -355,6 +356,12 @@ async fn drive(
                 )),
                 Ok(_) => Ok(()),
                 Err(broadcast::error::RecvError::Lagged(_)) => c.send(frame("resync", &json!({ "topic": "tunnels" }))),
+                Err(broadcast::error::RecvError::Closed) => Ok(()),
+            },
+            ev = rules.recv() => match ev {
+                Ok(h) if topics.contains(&Topic::Stats) => c.send(frame("rule", &h.to_json())),
+                Ok(_) => Ok(()),
+                Err(broadcast::error::RecvError::Lagged(_)) => c.send(frame("resync", &json!({ "topic": "stats" }))),
                 Err(broadcast::error::RecvError::Closed) => Ok(()),
             },
             ev = recv_live(&mut live) => match ev {

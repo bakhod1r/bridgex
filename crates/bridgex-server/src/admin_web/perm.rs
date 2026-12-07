@@ -132,6 +132,20 @@ impl RolePerms {
         role == Role::Admin || self.0.get(&role).is_some_and(|s| s.contains(&p))
     }
 
+    /// Replaces a role's permissions. The admin row is never stored and `pause` is dropped
+    /// (admin only), mirroring [`Self::from_json`].
+    pub fn set(&mut self, role: Role, perms: impl IntoIterator<Item = Permission>) {
+        if role != Role::Admin {
+            self.0.insert(
+                role,
+                perms
+                    .into_iter()
+                    .filter(|p| *p != Permission::Pause)
+                    .collect(),
+            );
+        }
+    }
+
     /// Permission keys for `role`, in stable order.
     pub fn list(&self, role: Role) -> Vec<&'static str> {
         Permission::ALL
@@ -196,6 +210,7 @@ pub const ROUTES: &[(&str, &str, Access)] = &[
     ("GET", "/rules", Access::Perm(ManageSetup)),
     ("POST", "/rules", Access::Perm(ManageSetup)),
     ("PATCH", "/rules/*", Access::Perm(ManageSetup)),
+    ("PUT", "/rules/*", Access::Perm(ManageSetup)),
     ("DELETE", "/rules/*", Access::Perm(ManageSetup)),
 ];
 
@@ -246,6 +261,15 @@ mod tests {
         assert!(rp.list(Role::Viewer).is_empty());
         assert_eq!(rp.list(Role::Admin).len(), 8);
         assert_eq!(RolePerms::from_json("not json"), RolePerms::default());
+    }
+
+    #[test]
+    fn set_strips_pause_and_ignores_admin() {
+        let mut rp = RolePerms::default();
+        rp.set(Role::Viewer, [Permission::Pause, Permission::Kick]);
+        assert_eq!(rp.list(Role::Viewer), ["kick"]);
+        rp.set(Role::Admin, []);
+        assert_eq!(rp.list(Role::Admin).len(), 8);
     }
 
     #[test]

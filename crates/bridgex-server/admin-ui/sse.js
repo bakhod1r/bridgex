@@ -1,7 +1,7 @@
 // EventSource wrapper with its own reconnect (exponential backoff + jitter). The browser's native
 // retry is not used: it never retries after an HTTP error. After an outage a synthetic `resync`
 // event tells every page to refetch its snapshot.
-const EVENTS = ['hello', 'stats', 'tunnel', 'request', 'anomaly', 'resync', 'bye'];
+const EVENTS = ['hello', 'stats', 'tunnel', 'request', 'anomaly', 'rule', 'resync', 'bye'];
 
 export function createStream(topics, onStatus) {
   const handlers = new Map();

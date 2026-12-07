@@ -28,11 +28,12 @@ use serde_json::{json, Value};
 
 use super::auth::{api_error, is_json, json as reply_json, pct_decode, AdminAuth, Authed};
 use super::local as localpw;
-use super::perm::Role;
+use super::perm::{Permission, Role};
 use super::Visitor;
 use crate::store::admin::{self as db, AuditRow};
 use crate::store::audit::verify_chain;
 use crate::store::local as creds;
+use crate::store::rules::{self, Action, Metric, Rule};
 use crate::store::users::{BlockScope, LimitsPatch, UserStatus};
 use crate::store::StoreError;
 use crate::tunnel::{unix_ms, Tunnel};
@@ -434,6 +435,11 @@ impl AdminAuth {
             ("GET", ["system"]) => self.system(sh, q).await,
             ("GET", ["roles"]) => self.roles(sh).await,
             ("GET", ["rules"]) => self.rules(sh).await,
+            ("PUT", ["roles", role]) => self.role_put(v, a, role, h, &body).await,
+            ("POST", ["rules"]) => self.rule_create(sh, v, a, h, &body).await,
+            ("PATCH", ["rules", id]) => self.rule_update(sh, v, a, id, h, &body, false).await,
+            ("PUT", ["rules", id]) => self.rule_update(sh, v, a, id, h, &body, true).await,
+            ("DELETE", ["rules", id]) => self.rule_delete(sh, v, a, id).await,
             ("POST", ["tunnels", host, "kick"]) => self.tunnel_kick(sh, v, a, host, h, &body).await,
             ("POST", ["tunnels", host, "pause"]) => {
                 self.tunnel_pause(sh, v, a, host, h, &body).await
@@ -1437,6 +1443,249 @@ impl AdminAuth {
     async fn audit_verify(&self) -> Resp {
         match self.db.run(|c, k| verify_chain(c, k)).await {
             Ok(rep) => ok(&json!({ "ok": rep.ok(), "rows": rep.rows, "first_bad": rep.first_bad })),
+            Err(e) => store_err(e),
+        }
+    }
+
+    // ---- role permissions ----------------------------------------------------------
+
+    /// `PUT /roles/{role}` with `{"permissions": [...]}`: replaces a role's permission set.
+    ///
+    /// Only an admin may do this, so no role edit can lock the last admin out: the admin row
+    /// is immutable (always all permissions) and `pause` stays admin only.
+    async fn role_put(
+        &self,
+        v: &Visitor,
+        a: &Authed,
+        role: &str,
+        h: &hyper::HeaderMap,
+        body: &Bytes,
+    ) -> Resp {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct B {
+            permissions: Vec<String>,
+        }
+        let Some(role) = Role::parse(role) else {
+            return not_found("role");
+        };
+        if a.role != Role::Admin {
+            return protected("only an admin edits role permissions");
+        }
+        if role == Role::Admin {
+            return protected("the admin role cannot be edited");
+        }
+        let b: B = match body_of(h, body) {
+            Ok(b) => b,
+            Err(r) => return r,
+        };
+        if b.permissions.len() > Permission::ALL.len() * 2 {
+            return invalid("too many permissions");
+        }
+        let mut perms = Vec::new();
+        for k in &b.permissions {
+            match Permission::from_key(k) {
+                Some(Permission::Pause) => return invalid("pause is admin only"),
+                Some(p) => {
+                    if !perms.contains(&p) {
+                        perms.push(p);
+                    }
+                }
+                None => return invalid("unknown permission"),
+            }
+        }
+        let (actor, ip, now) = (Self::actor(a), self.audit_ip(v.ip), (self.clock)());
+        let res = self
+            .db
+            .run(move |c, k| {
+                db::set_role_permissions(c, k, (&actor, ip.as_deref()), role, &perms, now)
+            })
+            .await;
+        match res {
+            Ok(changed) => {
+                let now_perms = match self
+                    .db
+                    .run(move |c, _| db::role_perms(c).map(|m| m.list(role)))
+                    .await
+                {
+                    Ok(p) => p,
+                    Err(e) => return store_err(e),
+                };
+                ok(&json!({
+                    "role": role.as_str(),
+                    "permissions": now_perms,
+                    "changed": changed.is_some(),
+                }))
+            }
+            Err(e) => store_err(e),
+        }
+    }
+
+    // ---- abuse rules ---------------------------------------------------------------
+
+    async fn rule_create(
+        &self,
+        sh: &Shared,
+        v: &Visitor,
+        a: &Authed,
+        h: &hyper::HeaderMap,
+        body: &Bytes,
+    ) -> Resp {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct B {
+            name: String,
+            metric: String,
+            threshold: f64,
+            window_secs: i64,
+            action: String,
+            #[serde(default)]
+            enabled: bool,
+            #[serde(default)]
+            min_volume: i64,
+            #[serde(default)]
+            action_secs: Option<i64>,
+        }
+        if sh.access.is_none() {
+            return internal();
+        }
+        let b: B = match body_of(h, body) {
+            Ok(b) => b,
+            Err(r) => return r,
+        };
+        let (Some(metric), Some(action)) = (Metric::parse(&b.metric), Action::parse(&b.action))
+        else {
+            return invalid("unknown metric or action");
+        };
+        let rule = Rule {
+            id: 0,
+            name: b.name.trim().to_owned(),
+            enabled: b.enabled,
+            metric,
+            threshold: b.threshold,
+            window_secs: b.window_secs,
+            min_volume: b.min_volume,
+            action,
+            action_secs: b.action_secs,
+            created_at: 0,
+            updated_at: 0,
+        };
+        let (actor, ip, now) = (Self::actor(a), self.audit_ip(v.ip), (self.clock)());
+        match self
+            .db
+            .run(move |c, k| rules::create(c, k, (&actor, ip.as_deref()), now, &rule))
+            .await
+        {
+            Ok(r) => created(&r.to_json()),
+            Err(e) => store_err(e),
+        }
+    }
+
+    /// `PATCH /rules/{id}` changes the fields given; `PUT` (`full`) needs the whole rule.
+    #[allow(clippy::too_many_arguments)]
+    async fn rule_update(
+        &self,
+        sh: &Shared,
+        v: &Visitor,
+        a: &Authed,
+        id: &str,
+        h: &hyper::HeaderMap,
+        body: &Bytes,
+        full: bool,
+    ) -> Resp {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct B {
+            name: Option<String>,
+            enabled: Option<bool>,
+            metric: Option<String>,
+            threshold: Option<f64>,
+            window_secs: Option<i64>,
+            min_volume: Option<i64>,
+            action: Option<String>,
+            // Absent = unchanged, `null` = until lifted by hand.
+            #[serde(default, deserialize_with = "some_opt")]
+            action_secs: Option<Option<i64>>,
+        }
+        let Some(id) = parse_id(id) else {
+            return invalid("invalid rule id");
+        };
+        let Some(access) = sh.access.as_ref() else {
+            return internal();
+        };
+        let b: B = match body_of(h, body) {
+            Ok(b) => b,
+            Err(r) => return r,
+        };
+        let given = [
+            b.name.is_some(),
+            b.enabled.is_some(),
+            b.metric.is_some(),
+            b.threshold.is_some(),
+            b.window_secs.is_some(),
+            b.min_volume.is_some(),
+            b.action.is_some(),
+            b.action_secs.is_some(),
+        ];
+        if full && given.contains(&false) {
+            return invalid("PUT needs every field; use PATCH for a partial change");
+        }
+        if !given.contains(&true) {
+            return invalid("give at least one field");
+        }
+        let old = match access.store().read(move |c| rules::get(c, id)).await {
+            Ok(Some(r)) => r,
+            Ok(None) => return not_found("rule"),
+            Err(e) => return store_err(e),
+        };
+        let metric = match b.metric.as_deref().map(Metric::parse) {
+            None => old.metric,
+            Some(Some(m)) => m,
+            Some(None) => return invalid("unknown metric"),
+        };
+        let action = match b.action.as_deref().map(Action::parse) {
+            None => old.action,
+            Some(Some(x)) => x,
+            Some(None) => return invalid("unknown action"),
+        };
+        let new = Rule {
+            name: b.name.map_or(old.name.clone(), |n| n.trim().to_owned()),
+            enabled: b.enabled.unwrap_or(old.enabled),
+            metric,
+            threshold: b.threshold.unwrap_or(old.threshold),
+            window_secs: b.window_secs.unwrap_or(old.window_secs),
+            min_volume: b.min_volume.unwrap_or(old.min_volume),
+            action,
+            action_secs: b.action_secs.unwrap_or(old.action_secs),
+            ..old
+        };
+        let (actor, ip, now) = (Self::actor(a), self.audit_ip(v.ip), (self.clock)());
+        match self
+            .db
+            .run(move |c, k| rules::update(c, k, (&actor, ip.as_deref()), now, id, &new))
+            .await
+        {
+            Ok(Some(r)) => ok(&r.to_json()),
+            Ok(None) => not_found("rule"),
+            Err(e) => store_err(e),
+        }
+    }
+
+    async fn rule_delete(&self, sh: &Shared, v: &Visitor, a: &Authed, id: &str) -> Resp {
+        let Some(id) = parse_id(id) else {
+            return invalid("invalid rule id");
+        };
+        if sh.access.is_none() {
+            return internal();
+        }
+        let (actor, ip, now) = (Self::actor(a), self.audit_ip(v.ip), (self.clock)());
+        match self
+            .db
+            .run(move |c, k| rules::delete(c, k, (&actor, ip.as_deref()), now, id))
+            .await
+        {
+            Ok(true) => ok(&json!({ "ok": true })),
+            Ok(false) => not_found("rule"),
             Err(e) => store_err(e),
         }
     }

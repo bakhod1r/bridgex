@@ -23,8 +23,36 @@ pub struct TunnelEvent {
     pub detail: String,
 }
 
+/// An abuse rule that fired and acted. Carries a subject (user key or address prefix), no
+/// secrets.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RuleHit {
+    pub rule: String,
+    pub metric: &'static str,
+    /// User key, or the stored address prefix for per-address metrics.
+    pub subject: String,
+    pub value: f64,
+    pub threshold: f64,
+    pub action: &'static str,
+    /// What was done: `flagged`, `suspended` or `blocked`.
+    pub outcome: &'static str,
+    pub at: i64,
+}
+
+impl RuleHit {
+    pub fn to_json(&self) -> serde_json::Value {
+        serde_json::json!({
+            "rule": self.rule, "metric": self.metric, "subject": self.subject,
+            "value": self.value, "threshold": self.threshold, "action": self.action,
+            "outcome": self.outcome, "at": self.at,
+        })
+    }
+}
+
 pub struct Console {
     pub tunnels: broadcast::Sender<TunnelEvent>,
+    /// Abuse rule hits, for the stream's `rule` event.
+    pub rules: broadcast::Sender<RuleHit>,
     /// Per-batch ticks of the event writer; `None` without `[state]`.
     pub live: Option<broadcast::Sender<LiveTick>>,
     pub started: Instant,
@@ -42,6 +70,7 @@ impl Console {
     pub fn new(live: Option<broadcast::Sender<LiveTick>>) -> Self {
         Self {
             tunnels: broadcast::channel(256).0,
+            rules: broadcast::channel(64).0,
             live,
             started: Instant::now(),
             sse_clients: AtomicUsize::new(0),

@@ -1,0 +1,265 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>bridgex privacy notice for self-hosted deployments</title>
+<meta name="description" content="What a self-hosted bridgex server stores, how long it keeps it, and how operators delete or prune data.">
+<meta name="color-scheme" content="light dark">
+<link rel="icon" type="image/png" href="assets/favicon.png">
+<link rel="apple-touch-icon" href="assets/apple-touch-icon.png">
+<link rel="canonical" href="https://bakhod1r.github.io/bridgex/privacy.html">
+<meta property="og:type" content="website">
+<meta property="og:title" content="bridgex privacy notice for self-hosted deployments">
+<meta property="og:description" content="What a self-hosted bridgex server stores, how long it keeps it, and how operators delete or prune data.">
+<meta property="og:image" content="https://bakhod1r.github.io/bridgex/assets/social-preview.png">
+<meta name="twitter:card" content="summary_large_image">
+<style>
+  /* Tokens: brand navy / cyan / orange from the logo. Text pairs checked for >= 4.5:1. */
+  :root {
+    --bg: #f8fafc; --surface: #ffffff; --surface-2: #eef2f7; --fg: #0b1b3a; --muted: #475569;
+    --line: #d5dde8; --accent: #c2410c; --on-accent: #ffffff; --accent-soft: #fff1e8;
+    --link: #0b5cab; --cyan: #0e7490; --ok: #15803d; --code-bg: #0b1b3a; --code-fg: #e6edf7; --code-dim: #8da2c0;
+    --ring: #0b5cab; --radius: 12px;
+    --font: ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+    --mono: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, "Liberation Mono", monospace;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #070d1c; --surface: #0e1730; --surface-2: #14203f; --fg: #eaf0fb; --muted: #9fb0cb;
+      --line: #223256; --accent: #f97316; --on-accent: #1a0d02; --accent-soft: #2a1608;
+      --link: #7cc0ff; --cyan: #5ee0f5; --ok: #4ade80; --code-bg: #050a16; --code-fg: #e6edf7; --code-dim: #7d92b4;
+      --ring: #7cc0ff;
+    }
+  }
+  *, *::before, *::after { box-sizing: border-box; }
+  html { scroll-behavior: smooth; -webkit-text-size-adjust: 100%; }
+  @media (prefers-reduced-motion: reduce) { html { scroll-behavior: auto; } * { transition: none !important; animation: none !important; } }
+  body { margin: 0; background: var(--bg); color: var(--fg); font: 16px/1.65 var(--font); }
+  img, svg { max-width: 100%; }
+  a { color: var(--link); text-underline-offset: 3px; }
+  a:hover { text-decoration-thickness: 2px; }
+  :focus-visible { outline: 3px solid var(--ring); outline-offset: 2px; border-radius: 6px; }
+  .skip { position: absolute; left: -999px; top: 8px; background: var(--surface); color: var(--fg); padding: 8px 14px; border-radius: 8px; z-index: 20; border: 1px solid var(--line); }
+  .skip:focus { left: 8px; }
+  .wrap { width: min(1080px, 100% - 40px); margin-inline: auto; }
+
+  /* header */
+  header.top { position: sticky; top: 0; z-index: 10; background: color-mix(in srgb, var(--bg) 88%, transparent); backdrop-filter: blur(10px); border-bottom: 1px solid var(--line); }
+  .bar { display: flex; align-items: center; justify-content: space-between; gap: 16px; min-height: 60px; }
+  .brand { display: flex; align-items: center; gap: 10px; font-weight: 700; letter-spacing: -.01em; color: var(--fg); text-decoration: none; font-size: 1.1rem; }
+  .brand img { width: 30px; height: 30px; }
+  nav ul { list-style: none; display: flex; gap: 4px; margin: 0; padding: 0; align-items: center; }
+  nav a { display: inline-flex; align-items: center; min-height: 44px; padding: 0 12px; color: var(--muted); text-decoration: none; border-radius: 8px; font-size: .95rem; }
+  nav a:hover { color: var(--fg); background: var(--surface-2); }
+  nav a.gh { color: var(--fg); border: 1px solid var(--line); }
+  @media (max-width: 640px) { nav li.opt { display: none; } }
+
+  /* hero */
+  .hero { padding: 72px 0 56px; text-align: center; }
+  .logo { display: block; margin: 0 auto 18px; width: min(220px, 56vw); height: auto; }
+  h1 { font-size: clamp(2rem, 5.2vw, 3.4rem); line-height: 1.1; letter-spacing: -.03em; margin: 0 auto 16px; max-width: 18ch; text-wrap: balance; }
+  h1 .x { color: var(--accent); }
+  .lead { font-size: clamp(1.05rem, 2.2vw, 1.25rem); color: var(--muted); max-width: 56ch; margin: 0 auto 28px; text-wrap: pretty; }
+  .cta { display: flex; flex-wrap: wrap; gap: 12px; justify-content: center; margin-bottom: 40px; }
+  .btn { display: inline-flex; align-items: center; gap: 8px; min-height: 46px; padding: 0 20px; border-radius: 10px; font-weight: 600; text-decoration: none; border: 1px solid var(--line); color: var(--fg); background: var(--surface); transition: background .16s, border-color .16s, transform .16s; cursor: pointer; font-size: 1rem; }
+  .btn:hover { background: var(--surface-2); border-color: var(--muted); }
+  .btn.primary { background: var(--accent); color: var(--on-accent); border-color: var(--accent); }
+  .btn.primary:hover { filter: brightness(1.08); }
+  .btn svg { width: 18px; height: 18px; }
+
+  /* install box */
+  .install { max-width: 720px; margin: 0 auto; text-align: left; background: var(--code-bg); border: 1px solid var(--line); border-radius: var(--radius); overflow: hidden; }
+  .tabs { display: flex; gap: 2px; padding: 8px 8px 0; border-bottom: 1px solid #1c2a4a; overflow-x: auto; }
+  .tabs button { font: inherit; font-size: .9rem; min-height: 40px; padding: 0 14px; background: none; border: 0; color: var(--code-dim); cursor: pointer; border-radius: 8px 8px 0 0; white-space: nowrap; }
+  .tabs button[aria-selected="true"] { color: var(--code-fg); background: #12204a; box-shadow: inset 0 -2px 0 var(--accent); }
+  .tabs button:hover { color: var(--code-fg); }
+  .panel { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 16px 16px 16px 20px; }
+  .panel[hidden] { display: none; }
+  .panel pre { margin: 0; overflow-x: auto; color: var(--code-fg); font: 14.5px/1.7 var(--mono); flex: 1; }
+  .panel .p { color: var(--code-dim); user-select: none; }
+  .copy { flex: none; min-width: 44px; min-height: 44px; display: inline-flex; align-items: center; justify-content: center; gap: 6px; padding: 0 12px; background: #12204a; color: var(--code-fg); border: 1px solid #243665; border-radius: 8px; font: inherit; font-size: .85rem; cursor: pointer; transition: background .16s; }
+  .copy:hover { background: #1b2d63; }
+  .copy svg { width: 16px; height: 16px; }
+  .copy[data-done="true"] { color: #4ade80; border-color: #1f6f3d; }
+  .note { color: var(--muted); font-size: .9rem; margin: 14px auto 0; max-width: 720px; text-align: left; }
+
+  /* sections */
+  section { padding: 64px 0; border-top: 1px solid var(--line); }
+  h2 { font-size: clamp(1.5rem, 3.2vw, 2rem); letter-spacing: -.02em; margin: 0 0 8px; line-height: 1.2; }
+  .sub { color: var(--muted); margin: 0 0 32px; max-width: 60ch; }
+  section[id], .hero[id] { scroll-margin-top: 72px; }
+  .steps2 { margin: 18px 0 0; padding-left: 1.3rem; display: grid; gap: 14px; }
+  .steps2 li { padding-left: 6px; }
+  .steps2 li pre.block { margin: 10px 0; }
+  .shots { display: grid; gap: 16px; grid-template-columns: repeat(2, 1fr); margin-top: 20px; }
+  @media (max-width: 700px) { .shots { grid-template-columns: 1fr; } }
+  .shots figure { margin: 0; background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius); overflow: hidden; }
+  .shots img, .tour img { display: block; width: 100%; height: auto; }
+  .shots figcaption { padding: 10px 14px; color: var(--muted); font-size: .9rem; border-top: 1px solid var(--line); }
+  .tour { margin: 22px 0 0; border: 1px solid var(--line); border-radius: var(--radius); overflow: hidden; background: var(--surface); }
+  .badge-dev { display: inline-block; margin-left: 8px; padding: 2px 10px; border-radius: 99px; border: 1px solid var(--line); color: var(--muted); font: 600 .72rem/1.6 var(--mono, monospace); letter-spacing: .06em; text-transform: uppercase; vertical-align: middle; }
+  .grid { display: grid; gap: 16px; grid-template-columns: repeat(3, 1fr); }
+  @media (max-width: 900px) { .grid { grid-template-columns: repeat(2, 1fr); } }
+  @media (max-width: 560px) { .grid { grid-template-columns: 1fr; } }
+  .card { background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius); padding: 20px; }
+  .card h3 { margin: 12px 0 6px; font-size: 1.05rem; letter-spacing: -.01em; }
+  .card p { margin: 0; color: var(--muted); font-size: .96rem; }
+  .ico { width: 40px; height: 40px; border-radius: 10px; display: grid; place-items: center; background: var(--accent-soft); color: var(--accent); }
+  .ico svg { width: 22px; height: 22px; }
+
+  /* flow diagram */
+  .flow { background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius); padding: 24px; }
+  .flow svg { width: 100%; height: auto; display: block; }
+  .flow text { font-family: var(--font); fill: var(--fg); font-size: 14px; }
+  .flow .dim { fill: var(--muted); font-size: 12px; }
+  .flow .box { fill: var(--surface-2); stroke: var(--line); }
+  .flow .line { stroke: var(--muted); stroke-width: 2; fill: none; }
+  .flow .tun { stroke: var(--cyan); stroke-width: 3; fill: none; stroke-dasharray: 6 5; }
+  .steps { margin: 24px 0 0; padding: 0; list-style: none; display: grid; gap: 12px; counter-reset: s; }
+  .steps li { counter-increment: s; display: grid; grid-template-columns: 34px 1fr; gap: 12px; align-items: start; color: var(--muted); }
+  .steps li::before { content: counter(s); display: grid; place-items: center; width: 30px; height: 30px; border-radius: 50%; background: var(--accent-soft); color: var(--accent); font-weight: 700; font-size: .9rem; }
+  .steps b { color: var(--fg); }
+
+  /* code / tables */
+  pre.block { background: var(--code-bg); color: var(--code-fg); border: 1px solid var(--line); border-radius: var(--radius); padding: 16px 20px; overflow-x: auto; font: 14px/1.7 var(--mono); margin: 0 0 16px; }
+  pre.block .c { color: var(--code-dim); }
+  code { font-family: var(--mono); font-size: .9em; background: var(--surface-2); padding: 1px 6px; border-radius: 5px; }
+  .two { display: grid; gap: 24px; grid-template-columns: 1fr 1fr; align-items: start; }
+  @media (max-width: 800px) { .two { grid-template-columns: 1fr; } }
+  .tablewrap { overflow-x: auto; border: 1px solid var(--line); border-radius: var(--radius); background: var(--surface); }
+  table { border-collapse: collapse; width: 100%; font-size: .95rem; min-width: 360px; }
+  th, td { text-align: left; padding: 10px 14px; border-bottom: 1px solid var(--line); }
+  th { color: var(--muted); font-weight: 600; font-size: .85rem; letter-spacing: .02em; text-transform: uppercase; }
+  tr:last-child td { border-bottom: 0; }
+
+  footer { border-top: 1px solid var(--line); padding: 32px 0 48px; color: var(--muted); font-size: .92rem; }
+  footer .row { display: flex; flex-wrap: wrap; gap: 12px 24px; justify-content: space-between; align-items: center; }
+  footer ul { list-style: none; display: flex; gap: 20px; margin: 0; padding: 0; flex-wrap: wrap; }
+
+  .doc { padding: 40px 0 24px; }
+  .doc h1 { max-width: none; text-align: left; font-size: clamp(1.8rem, 4.4vw, 2.6rem); margin: 0 0 10px; }
+  .doc .lead { margin: 0 0 24px; text-align: left; max-width: 68ch; }
+  .doc section { padding: 36px 0; }
+  .doc h2 { margin-top: 0; }
+  .doc h3 { margin: 22px 0 6px; font-size: 1.1rem; }
+  .doc p, .doc li { max-width: 72ch; }
+  .doc ul.l { padding-left: 1.3rem; display: grid; gap: 6px; }
+  .toc { display: flex; flex-wrap: wrap; gap: 6px 14px; padding: 0; margin: 0 0 8px; list-style: none; }
+  .toc a { display: inline-flex; align-items: center; min-height: 44px; }
+  .callout { border: 1px solid var(--line); border-left: 4px solid var(--accent); background: var(--surface); border-radius: var(--radius); padding: 12px 16px; margin: 16px 0; max-width: 72ch; }
+  .callout p { margin: 0; }
+  td code, th code { white-space: nowrap; }
+</style>
+</head>
+<body>
+<a class="skip" href="#main">Skip to content</a>
+<header class="top">
+  <div class="wrap bar">
+    <a class="brand" href="index.html"><img src="assets/favicon.png" alt="" width="30" height="30">bridgex</a>
+    <nav aria-label="Primary">
+      <ul>
+        <li class="opt"><a href="index.html#features">Features</a></li>
+        <li class="opt"><a href="index.html#console">Console</a></li>
+        <li class="opt"><a href="admin.html">Admin docs</a></li>
+        <li class="opt"><a href="privacy.html" aria-current="page">Privacy</a></li>
+        <li><a class="gh" href="https://github.com/bakhod1r/bridgex">GitHub</a></li>
+      </ul>
+    </nav>
+  </div>
+</header>
+<main id="main" class="doc"><div class="wrap">
+<h1>Privacy notice</h1>
+<p class="lead">bridgex is self-hosted software. There is no bridgex company service in the middle: the person or organisation running a bridgex server (the operator) decides what is kept, and is the party responsible for your data. This page describes what the software stores so operators can inform their users and users can ask the right questions.</p>
+<ul class="toc" aria-label="On this page">
+  <li><a href="#stores">What the server stores</a></li><li><a href="#never">What it never stores</a></li><li><a href="#retention">Retention</a></li><li><a href="#phone">No phoning home</a></li><li><a href="#operator">Operator responsibilities</a></li><li><a href="#delete">Deleting data</a></li>
+</ul>
+
+<section id="stores">
+<h2>What the server stores</h2>
+<p>Without a <code>[state]</code> section the server keeps no database: tunnels live in memory and token hashes in your token file. With the admin console enabled it keeps a SQLite database (<code>bridgex.db</code>) in the state directory, readable only by the service user (mode 0600).</p>
+<div class="tablewrap"><table>
+<thead><tr><th>Data</th><th>Contents</th></tr></thead>
+<tbody>
+<tr><td>Request log</td><td>Per public request: time, kind (http, ws, tcp), user, tunnel and host, client address, method, path, status, outcome, bytes in and out, time to first byte, duration and the <code>User-Agent</code> header. Can be switched off with <code>request_log.enabled = false</code>.</td></tr>
+<tr><td>Usage rollups</td><td>Per minute and per hour, per user and host: request count, status classes, bytes and a latency histogram. No addresses or paths.</td></tr>
+<tr><td>Tunnel history</td><td>Per tunnel session: owner, host, protocol, open and close times, connection and byte counts, close reason and the control connection address.</td></tr>
+<tr><td>User records</td><td>Login identity (<code>github:&lt;login&gt;</code>, local username, or the Google subject), display name, email for Google sign-ins (an attribute, not the identity key), role, status, quotas, notes, approval and last-seen times.</td></tr>
+<tr><td>Credentials</td><td>Tunnel tokens as SHA-256 hashes (the plaintext is shown once and not stored). Local console passwords as argon2id hashes. Admin session ids as hashes.</td></tr>
+<tr><td>Audit log</td><td>Append-only, hash-chained rows: time, actor, action, target, details and a client address, for console writes and sign-in failures.</td></tr>
+<tr><td>Admin sessions</td><td>Hashed session id, login, creation, last-seen and expiry times, client address and <code>User-Agent</code> of the browser.</td></tr>
+<tr><td>IP blocks and rules</td><td>Address ranges blocked by an admin or a rule, with reason and expiry; abuse rule definitions.</td></tr>
+<tr><td>Cookies</td><td>The console sets <code>__Host-bx_session</code> (session, HttpOnly, Secure, SameSite=Strict) and, only during an OAuth sign-in, <code>__Host-bx_oauth</code> (10 minutes). There are no analytics or advertising cookies, and tunnelled sites' own cookies pass through untouched and are not recorded.</td></tr>
+</tbody></table></div>
+<p style="margin-top:14px"><b>Client addresses.</b> Every address written to the database goes through one function. By default (<code>ip_mode = "truncated"</code>) IPv4 keeps its /24 and IPv6 its /48. <code>"full"</code> stores whole addresses (operator opt-in); <code>"none"</code> stores no address. Behind a trusted proxy the address is taken from <code>X-Forwarded-For</code>. With <code>log_paths = false</code> only the first path segment is stored.</p>
+<p>The server also writes operational logs (journald or stdout) and exposes Prometheus metrics on the loopback admin address; those are outside the database and follow your host's log retention.</p>
+</section>
+
+<section id="never">
+<h2>What it never stores</h2>
+<ul class="l">
+<li>Request or response bodies, and TCP tunnel payloads.</li>
+<li>The <code>Authorization</code>, <code>Cookie</code>, <code>Set-Cookie</code> and <code>Proxy-Authorization</code> headers.</li>
+<li>Query strings or fragments.</li>
+<li>Plaintext tunnel tokens, passwords, session ids or GitHub access tokens.</li>
+</ul>
+<p>Tunnelled traffic is, however, readable by the server process while it is forwarded (the server terminates the tunnel's transport and, for HTTP, reads the request head). Anything you expose through a tunnel is public to whoever knows the URL.</p>
+</section>
+
+<section id="retention">
+<h2>Retention</h2>
+<p>A background job prunes by age. Defaults, all configurable under <code>[retention]</code>:</p>
+<div class="tablewrap"><table>
+<thead><tr><th>Data</th><th>Key</th><th>Default</th></tr></thead>
+<tbody>
+<tr><td>Request log</td><td><code>request_log_days</code>, <code>request_log_max_rows</code></td><td>30 days, 5,000,000 rows</td></tr>
+<tr><td>Minute rollups</td><td><code>minute_rollup_days</code></td><td>7 days</td></tr>
+<tr><td>Hour rollups</td><td><code>hour_rollup_days</code></td><td>400 days</td></tr>
+<tr><td>Tunnel history</td><td><code>tunnel_history_days</code></td><td>90 days</td></tr>
+<tr><td>Audit log</td><td>none</td><td>Kept until an operator runs <code>prune-audit</code></td></tr>
+<tr><td>User records, blocks, rules</td><td>none</td><td>Kept until removed by an operator</td></tr>
+</tbody></table></div>
+<p style="margin-top:14px">Admin sessions expire after 30 idle minutes or 12 hours by default. Backups are copies of the database and keep whatever it held at the time; the daily backup job keeps the newest 14.</p>
+</section>
+
+<section id="phone">
+<h2>No phoning home</h2>
+<p>The bridgex server, client and debug tools contain no telemetry, analytics, update checks or crash reporting. The console loads no third-party scripts, fonts or images. Outbound connections happen only when you configure them: GitHub or Google for sign-in and the GitHub device flow, and the destinations of your own tunnels. The installers and the release downloads are fetched from GitHub when you run them.</p>
+</section>
+
+<section id="operator">
+<h2>Operator responsibilities</h2>
+<ul class="l">
+<li>You are the data controller for your deployment. Tell your users what is recorded; this page is a starting point, not legal advice.</li>
+<li>Choose settings that match your obligations: shorter retention, <code>ip_mode = "none"</code> or <code>"truncated"</code>, <code>log_paths = false</code>, or <code>request_log.enabled = false</code> to keep only rollups.</li>
+<li>Restrict who holds console permissions (<code>view_activity</code> shows request metadata; <code>view_audit</code> shows the audit log) and review the audit log.</li>
+<li>Protect the state directory, the audit key and backups; copy backups off the host only to places you control, and expire them.</li>
+<li>Keep the software updated and report vulnerabilities through the repository's security advisory form.</li>
+</ul>
+</section>
+
+<section id="delete">
+<h2>Deleting and pruning data</h2>
+<ul class="l">
+<li><b>Request log, rollups, tunnel history</b>: lower the <code>[retention]</code> values and restart; the job removes older rows in chunks. Setting <code>request_log.enabled = false</code> stops new rows.</li>
+<li><b>Audit log</b>: <code>bridgex-server prune-audit --older-than &lt;days&gt; [--dry-run]</code>. The log is append-only otherwise, so this is the supported way to remove old entries.</li>
+<li><b>A person's records</b>: the console can block, reject or disable a user and revoke their tokens, but it has no hard-delete action. To erase a user, stop the server, remove their rows with <code>sqlite3</code> (take a backup first), and start it again. Audit rows naming them stay until pruned, because deleting them individually would break the chain.</li>
+<li><b>Everything</b>: stop the server and delete the state directory, including backups and any <code>bridgex.db.pre-v&lt;N&gt;.bak</code> files.</li>
+<li><b>Access requests</b>: ask the operator of the server you used; bridgex has no central copy.</li>
+</ul>
+</section>
+</div></main>
+<footer>
+  <div class="wrap row">
+    <span>MIT licensed. &copy; bridgex contributors.</span>
+    <ul>
+      <li><a href="index.html">Home</a></li>
+      <li><a href="admin.html">Admin console docs</a></li>
+      <li><a href="privacy.html">Privacy</a></li>
+      <li><a href="https://github.com/bakhod1r/bridgex">Source</a></li>
+      <li><a href="https://github.com/bakhod1r/bridgex/security/advisories/new">Report a vulnerability</a></li>
+    </ul>
+  </div>
+</footer>
+</body>
+</html>

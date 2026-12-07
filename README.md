@@ -16,21 +16,36 @@
 <p align="center">
   <a href="#quick-start">Quick start</a> ·
   <a href="#run-your-own-server">Run a server</a> ·
+  <a href="#admin-console">Admin console</a> ·
   <a href="#how-it-works">How it works</a> ·
   <a href="#configuration-reference-servertoml">Config</a> ·
   <a href="#security-notes">Security</a> ·
-  <a href="#debug-tools-bridgex-debug">Debug tools</a>
+  <a href="#debug-tools-bridgex-debug">Debug tools</a> ·
+  <a href="CHANGELOG.md">Changelog</a>
 </p>
 
 ## Features
 
 - **HTTP and raw TCP tunnels**: subdomains, WebSocket upgrades, any TCP protocol (SSH, databases).
 - **Encrypted by default**: control and data channels use TLS (rustls); tokens never cross the network in plaintext.
-- **One static binary per side**, no database: tokens live in a file, state lives in memory.
+- **One static binary per side.** Without the console there is no database: tokens live in a file, state lives in memory. With the console, state lives in one SQLite file.
 - **Safe to run in public**: per-user and per-tunnel limits, timeouts, per-IP rate limits, trusted-proxy aware `X-Forwarded-*`.
-- **Operable**: Prometheus `/metrics`, `/healthz`, graceful shutdown with drain, systemd unit, rollback-on-failure deploys.
+- **Operable**: Prometheus `/metrics`, `/healthz`, graceful shutdown with drain, hardened systemd unit, pre-deploy backups, rollback-on-failure deploys.
+- **Admin console** (optional): live tunnels, users and quotas, statistics, anomaly detection, abuse rules, roles, tamper-evident audit log, backups.
 - **Request inspector** (`bridgex-debug`) to see every request that goes through a tunnel.
-- **Auth**: token file or GitHub login with allow-lists.
+- **Auth**: token file or GitHub login with allow-lists; console sign-in with GitHub, Google or a local super admin.
+
+## Contents
+
+| | |
+|---|---|
+| Use it | [Quick start](#quick-start) |
+| Host it | [Run your own server](#run-your-own-server), [TLS certificates](#tls-certificates-lets-encrypt), [Deploys](#deploys), [nginx edge](#behind-an-nginx-edge-proxy) |
+| Manage it | [Admin console](#admin-console), [Backup, restore, rollback](#backup-restore-rollback-runbook) |
+| Understand it | [How it works](#how-it-works), [Configuration reference](#configuration-reference-servertoml), [Security notes](#security-notes) |
+| Contribute | [Development](#development), [`ADMIN_PLAN.md`](ADMIN_PLAN.md), [`CHANGELOG.md`](CHANGELOG.md) |
+
+More: [project site](https://bakhod1r.github.io/bridgex/), [admin console docs](docs/admin.html), [privacy notice](docs/privacy.html), [`SECURITY_AUDIT.md`](SECURITY_AUDIT.md).
 
 ## Admin console
 
@@ -39,9 +54,10 @@ An optional web console served by `bridgex-server` itself (SQLite state, embedde
 ### What exists today
 
 - **Sign-in**: GitHub OAuth (web flow, second OAuth app, `admin_users` allow-list), Google OIDC (`admin_emails`) and a local super admin (`local_login`, argon2id hash, forced password change at first sign-in, optional `local_users`). At least one method must be configured. Sessions are `__Host-` HttpOnly cookies with CSRF protection and idle/absolute timeouts; login attempts are rate limited.
-- **Roles**: `admin`, `member`, `viewer`, fixed in code and shown read-only on the Roles page.
-- **JSON API** under `/admin/api`: tunnels (kick, pause, resume), users (approve, block, quotas), API tokens, local users, activity, audit log, IP blocks, reserved names, statistics, anomalies, system info. Every mutation writes a hash-chained audit row.
-- **SPA** under `/admin/`: Overview (KPIs, traffic, status classes, latency percentiles, anomalies), Tunnels, Activity, Users, Roles, Setup (IP blocks, reserved names, rules, system), Audit.
+- **Roles**: `admin`, `member`, `viewer`. The admin role is fixed; admins edit what `member` and `viewer` may do on the Roles page (`PUT /roles/{role}`).
+- **JSON API** under `/admin/api`: tunnels (kick, pause, resume), users (approve, block, quotas), API tokens, local users, activity, audit log, IP blocks, reserved names, abuse rules, roles, statistics, anomalies, system info. Every mutation writes a hash-chained audit row.
+- **SPA** under `/admin/`: Overview (KPIs, traffic, status classes, latency percentiles, anomalies), Statistics (range selector, charts and tables), Tunnels, Activity, Users, Roles, Setup (IP blocks, reserved names, abuse rules, system), Audit.
+- **Abuse rules engine**: rules over requests per minute, 5xx share, bytes per hour, distinct addresses and failed sign-ins, with the actions flag, suspend user or block address prefix (see the runbook).
 - **Live updates**: Server-Sent Events at `/admin/api/stream` (capped by `sse_max_clients`).
 - **Statistics**: minute and hour rollups, request log with configurable IP truncation and retention.
 - **Quotas**: per-user `max_tunnels`, `requests_per_min`, `bytes_per_day` (charged about every second while a connection runs, which is cut once the budget is crossed), enforced on the hot path; `registration.mode = "approval"` queues new GitHub users as pending.
@@ -49,10 +65,11 @@ An optional web console served by `bridgex-server` itself (SQLite state, embedde
 
 ### What does not exist yet
 
-- The abuse **rules engine**: rules are listed read-only; nothing creates, edits or fires them (no automatic suspension or IP blocks from rules).
-- **Role editing** and custom roles (roles are read-only).
+- **Custom roles** (only the three built-in roles exist; their permission sets are editable).
 - The **4-streams-per-session** SSE cap (only the global `sse_max_clients` applies).
-- A separate **Statistics page** with zoom (statistics appear on Overview), and the user self-service page.
+- Chart **zoom** on the Statistics page and the user self-service page.
+- A `bridgex-server` API for pruning the audit log (it is a CLI command only).
+- Live verification of the full test suite for the newest additions (abuse rules, role editing, Statistics page) is recorded in [`ADMIN_PLAN.md`](ADMIN_PLAN.md).
 - Fonts and an icon sprite file (system fonts, inline icons).
 - The screenshots in `docs/assets` and `console-mock/` come from the design mock with simulated data, not from the live console.
 
@@ -114,6 +131,9 @@ All commands run on the server; none needs the service stopped except the restor
 - **Backup now**: `sudo -u bridgex /opt/bridgex/bin/bridgex-server backup /var/lib/bridgex/backups/manual-$(date -u +%Y%m%dT%H%M%SZ).db --config /opt/bridgex/server.toml`. It takes a consistent snapshot (SQLite `VACUUM INTO`: the audit rows and the chain anchor always match), writes mode 0600, refuses to overwrite and verifies the copy before reporting success.
 - **Verify a backup**: `bridgex-server restore-check <file> --config /opt/bridgex/server.toml` opens it read-only, runs `PRAGMA integrity_check`, checks the schema version is not newer than the binary and verifies the audit hash chain (the key comes from `--config` or `--audit-key-file`; a keyed log fails without it).
 - **Daily backups**: install `deploy/bridgex-backup` to `/usr/local/sbin/` and `deploy/systemd/bridgex-backup.service` plus `.timer` to `/etc/systemd/system/`, then `systemctl enable --now bridgex-backup.timer`. It writes `/var/lib/bridgex/backups/bridgex-<UTC>.db` as the `bridgex` user, verifies each file and keeps the newest 14 (`BRIDGEX_BACKUP_KEEP`, set with `systemctl edit bridgex-backup`). With a custom `[state]` dir the unit needs a drop-in, because it hardcodes `/var/lib/bridgex`: run `systemctl edit bridgex-backup` and add `[Unit]` / `ConditionPathExists=` (empty, resets the list) / `ConditionPathExists=<dir>/bridgex.db`, then `[Service]` / `ReadWritePaths=<dir>`; do the same `ReadWritePaths=<dir>` for `bridgex.service`. Backups sit on the same disk: copy them off the host (rsync, restic) for real disaster recovery. They hold user data, token hashes and the audit log, so protect them like the database.
+- **Prune the audit log**: never automatic. `bridgex-server prune-audit --older-than 365 --dry-run --config /opt/bridgex/server.toml` shows what would go; drop `--dry-run` to do it. `--older-than <days>` is mandatory. It verifies the hash chain first (a broken chain is refused), deletes the leading run of rows older than the cutoff (the newest row always stays), records a checkpoint so `restore-check` and `GET /audit/verify` keep passing, and appends an `audit.pruned` row. Take a backup first; pruned rows are gone.
+- **Abuse rules**: the Setup page edits rules (`GET|POST /rules`, `PATCH|PUT|DELETE /rules/{id}`, permission `manage_setup`, every change audited). A rule is a metric (requests per minute, 5xx share, bytes per hour, distinct addresses per minute, failed sign-ins per address prefix) over a window with an action: flag, suspend the user (and end their tunnels), or block the address prefix for the public listener. The engine runs every minute, acts as `system:rule:<name>`, never repeats an action on an already suspended or blocked subject, never suspends admins and never blocks loopback. Shipped rules start disabled.
+- **Role permissions**: admins edit the member and viewer rows on the Roles page (`PUT /roles/{role}` with `{"permissions": [...]}`); the admin role and `pause` are fixed. Changes are audited as `role.permission` and apply on the next request.
 - **Restore**: `systemctl stop bridgex`; `restore-check` the chosen file; copy it over `/var/lib/bridgex/bridgex.db` (owner `bridgex`, mode 0600) and delete any stale `bridgex.db-wal` and `bridgex.db-shm` beside it; `systemctl start bridgex`. Rows written after the backup are lost.
 - **Migrations**: a newer binary applies schema migrations at start. Before migrating an existing database it writes `bridgex.db.pre-v<N>.bak` (consistent copy, mode 0600) in the state directory; a failed migration rolls back.
 - **Downgrade policy**: a binary only runs a database whose schema version is less than or equal to the one it knows. An older binary on a newer database refuses to start with `database schema version N is newer than this binary supports`. Rolling back across a schema change therefore means restoring the matching backup (`bridgex.db.pre-v<N>.bak` or a pre-deploy backup) first. Rolling back between releases with the same schema needs no database change.
@@ -515,9 +535,9 @@ configuration check on one server, not a penetration test of it.
 | Scope | server, protocol, client, debug inspector, config, deploy and install scripts, Dockerfile, CI workflows, admin console design |
 | Result | 0 critical, 2 high, 12 medium, 16 low, 4 informational |
 | Fixed in code, with tests | both high findings (example token that worked as a login, root-run unsigned deploy), request-smuggling and forwarded-header spoofing, data-port and public connection exhaustion, IPv6 rate-limit bypass, subdomain takeover after a disconnect, debug-UI DNS rebinding, audit-log tampering (keyed hash chain with an anchor), unsafe config combinations, CI supply chain (actions pinned to commit SHAs, provenance attestation, optional minisign signing), hardened deploy, systemd and DNS hook scripts |
-| Fixed in the design, built with the console | server-side roles and permissions, local-login hashing and lockout, Google OIDC validation, console origin. GitHub, Google and local sign-in, sessions, CSRF and the permission checks are implemented and tested, and so is the console JSON API under `/admin/api` (tunnels with kick/pause/resume, users, tokens, local users, activity, audit, IP blocks, reserved names; statistics and the UI come later) |
+| Fixed in the design, built with the console | server-side roles and permissions, local-login hashing and lockout, Google OIDC validation, console origin. GitHub, Google and local sign-in, sessions, CSRF and the permission checks are implemented and tested, and so is the console JSON API under `/admin/api` (tunnels, users, tokens, local users, activity, audit, IP blocks, reserved names, rules, roles, statistics) and the embedded UI, including a browser end-to-end suite with an accessibility check |
 | Checked on a live host | the static x86_64 musl build (bundled SQLite) runs on the VPS; a staging instance on loopback ports passed tunnel, public HTTP, SQLite state, audit anchor, metrics and console-redirect/401 probes; `systemd-analyze verify` is clean and `systemd-analyze security` rates the unit 1.1 OK; `scripts/check-setup.sh` passes 10/10 (DNS, wildcard TLS, HTTPS redirect); the build then replaced the production binary with the other services untouched. One real issue found and fixed: a dev server opening ~100 parallel requests behind nginx hit the per-IP connection cap and got 429. An external `nmap` scan (ports 1-1024 plus the bridgex ranges) found only the expected bridgex ports: 4321 (TLS 1.3 only), the private data ports, and nginx 80/443 (TLS 1.2/1.3, grade A ciphers); `/metrics`, `/healthz` and the console path are not reachable from the internet; SSH is key-only |
-| Open | low-severity items listed in the report, and what still has not run end to end on a live host: the `bridgex-deploy` script, the release workflow and the Docker image |
+| Open | low-severity items listed in the report; the Docker image and the OAuth sign-in with real GitHub and Google accounts have not run end to end on a live host. `bridgex-deploy` and `bridgex-rollback` were rehearsed on the production server (deploy, failed health check, rollback) |
 
 Automated checks run on every change: `cargo fmt`, `clippy -D warnings`, the full test suite,
 `cargo audit` (RustSec advisories) and `cargo deny` (licenses, bans, sources); shell scripts run
@@ -584,8 +604,18 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 ```
 
+Other checks:
+
+```sh
+sh deploy/test-deploy.sh && sh deploy/test-backup.sh && sh deploy/test-unit-sync.sh   # deploy, backup and unit scripts
+cd e2e && npm ci && npx playwright install chromium && npx playwright test             # console in a real browser, with axe
+scripts/console-demo.sh                                                                # local console with mock OAuth providers
+```
+
+Set `CARGO_INCREMENTAL=0` if disk space is tight: `target/` grows to tens of gigabytes otherwise.
+
 CI also runs `cargo deny check` and `cargo audit`. Releases are cut by pushing a `v*` tag
-(`workflow_dispatch` does a dry run without publishing).
+(`workflow_dispatch` does a dry run without publishing). Changes are listed in [`CHANGELOG.md`](CHANGELOG.md).
 
 ## License
 

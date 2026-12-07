@@ -228,6 +228,7 @@ async fn every_reference_in_the_shell_and_modules_resolves() {
         "charts.js",
         "pages/overview.js",
         "pages/users.js",
+        "pages/stats.js",
         "styles/app.css",
         "theme.js",
     ] {

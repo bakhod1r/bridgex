@@ -198,11 +198,100 @@ fn db_cmd(cmd: &str, args: &[String], out: &mut impl std::io::Write) -> anyhow::
     Ok(())
 }
 
+const PRUNE_USAGE: &str = "usage: bridgex-server prune-audit --older-than <days> [--dry-run] [--config <server.toml> | --state-dir <dir>] [--audit-key-file <file>]";
+
+/// `bridgex-server prune-audit`: drops audit rows older than N days and leaves a verifiable
+/// chain (checkpoint plus an `audit.pruned` row). `--older-than` is mandatory.
+fn prune_audit_cmd(
+    args: &[String],
+    now_ms: i64,
+    out: &mut impl std::io::Write,
+) -> anyhow::Result<()> {
+    let (mut days, mut dry_run) = (None, false);
+    let (mut config, mut state_dir, mut key_file) = (None, None, None);
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        let mut val = |name: &str| -> anyhow::Result<String> {
+            it.next()
+                .cloned()
+                .with_context(|| format!("{name} needs a value\n{PRUNE_USAGE}"))
+        };
+        match a.as_str() {
+            "--older-than" => {
+                let v = val("--older-than")?;
+                let n = v
+                    .strip_suffix('d')
+                    .unwrap_or(&v)
+                    .parse::<u32>()
+                    .ok()
+                    .filter(|n| *n >= 1)
+                    .with_context(|| {
+                        format!("--older-than must be a whole number of days >= 1\n{PRUNE_USAGE}")
+                    })?;
+                days = Some(n);
+            }
+            "--dry-run" => dry_run = true,
+            "--config" => config = Some(PathBuf::from(val("--config")?)),
+            "--state-dir" => state_dir = Some(PathBuf::from(val("--state-dir")?)),
+            "--audit-key-file" => key_file = Some(PathBuf::from(val("--audit-key-file")?)),
+            f => anyhow::bail!("unexpected argument {f}\n{PRUNE_USAGE}"),
+        }
+    }
+    let days = days.with_context(|| {
+        format!("--older-than <days> is required; refusing to prune without it\n{PRUNE_USAGE}")
+    })?;
+    let config = config.or_else(|| std::env::var_os("BRIDGEX_CONFIG").map(PathBuf::from));
+    let cfg = config
+        .as_deref()
+        .map(bridgex_server::Config::load)
+        .transpose()
+        .context("loading config")?;
+    let o = DbOpts {
+        file: PathBuf::new(),
+        config,
+        state_dir,
+        key_file,
+    };
+    let key = db_key(&o, cfg.as_ref())?;
+    let dir = o
+        .state_dir
+        .clone()
+        .or_else(|| cfg.as_ref()?.state.as_ref().map(|s| s.dir.clone()))
+        .context("no state directory: pass --config (with [state]) or --state-dir")?;
+    let r = bridgex_server::store::audit::prune_file(
+        &dir.join(bridgex_server::store::DB_FILE),
+        key.as_ref(),
+        days,
+        now_ms,
+        dry_run,
+    )?;
+    match (r.up_to_id, dry_run) {
+        (None, _) => writeln!(out, "nothing to prune: no audit rows older than {days} days")?,
+        (Some(id), true) => writeln!(
+            out,
+            "dry run: would delete {} audit rows (ids up to {id}), {} would remain; nothing changed",
+            r.rows, r.remaining
+        )?,
+        (Some(id), false) => writeln!(
+            out,
+            "deleted {} audit rows (ids up to {id}); {} remain, chain verified",
+            r.rows, r.remaining
+        )?,
+    }
+    Ok(())
+}
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let argv: Vec<String> = std::env::args().skip(1).collect();
     if let Some(cmd @ ("backup" | "restore-check")) = argv.first().map(String::as_str) {
         return db_cmd(cmd, &argv[1..], &mut std::io::stdout().lock());
+    }
+    if argv.first().map(String::as_str) == Some("prune-audit") {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX));
+        return prune_audit_cmd(&argv[1..], now, &mut std::io::stdout().lock());
     }
     if std::env::args().nth(1).as_deref() == Some("hash-password") {
         return hash_password_cmd(&mut std::io::stdin().lock(), &mut std::io::stdout().lock());
@@ -303,6 +392,69 @@ mod tests {
         assert!(db_cmd("backup", &sv(&[]), &mut out).is_err());
         assert!(db_cmd("restore-check", &sv(&["x", "--bogus"]), &mut out).is_err());
         assert!(db_cmd("restore-check", &sv(&["a", "b"]), &mut out).is_err());
+    }
+
+    #[test]
+    fn prune_audit_command() {
+        use bridgex_server::store::audit::{append, verify_chain, AuditEntry};
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("state");
+        let conn = bridgex_server::store::Store::open(&state)
+            .unwrap()
+            .writer_connection()
+            .unwrap();
+        let d = serde_json::json!({});
+        let day = 86_400_000_i64;
+        for ts in [day, 2 * day, 100 * day, 101 * day] {
+            let e = AuditEntry {
+                actor: "t",
+                action: "a.b",
+                target: None,
+                details: &d,
+                ip: None,
+            };
+            append(&conn, None, ts, &e).unwrap();
+        }
+        let st = state.to_str().unwrap();
+        let now = 102 * day;
+        let mut out = Vec::new();
+        // The flag is mandatory.
+        assert!(prune_audit_cmd(&sv(&["--state-dir", st]), now, &mut out).is_err());
+        assert!(prune_audit_cmd(
+            &sv(&["--state-dir", st, "--older-than", "0"]),
+            now,
+            &mut out
+        )
+        .is_err());
+        assert!(prune_audit_cmd(
+            &sv(&["--state-dir", st, "--older-than", "x"]),
+            now,
+            &mut out
+        )
+        .is_err());
+        assert!(prune_audit_cmd(&sv(&["--older-than", "30"]), now, &mut out).is_err());
+        let rows = || -> i64 {
+            conn.query_row("SELECT COUNT(*) FROM audit_log", [], |r| r.get(0))
+                .unwrap()
+        };
+        let a = sv(&["--state-dir", st, "--older-than", "30", "--dry-run"]);
+        prune_audit_cmd(&a, now, &mut out).unwrap();
+        assert!(String::from_utf8(out.clone())
+            .unwrap()
+            .contains("would delete 2"));
+        assert_eq!(rows(), 4);
+        prune_audit_cmd(
+            &sv(&["--state-dir", st, "--older-than", "30d"]),
+            now,
+            &mut out,
+        )
+        .unwrap();
+        assert_eq!(rows(), 3, "2 deleted, audit.pruned appended");
+        assert!(verify_chain(&conn, None).unwrap().ok());
+        let ck = dir.path().join("ck.db");
+        let args = sv(&[ck.to_str().unwrap(), "--state-dir", st]);
+        db_cmd("backup", &args, &mut out).unwrap();
+        db_cmd("restore-check", &sv(&[ck.to_str().unwrap()]), &mut out).unwrap();
     }
 
     #[test]

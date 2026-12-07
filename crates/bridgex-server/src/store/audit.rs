@@ -9,6 +9,10 @@
 //! SHA-256; every row from that id on is HMAC. Once recorded, the boundary is itself
 //! authenticated by a MAC and cannot be removed, and appending without the key is refused.
 //!
+//! Pruning (CLI only, never automatic) removes a prefix of the log and records a checkpoint in
+//! `meta` (id and hash of the last removed row, MAC'd when keyed); verification then starts the
+//! chain from that hash instead of the genesis value. See [`prune_before`].
+//!
 //! `meta` also holds the chain anchor (id and hash of the last row, MAC'd when keyed), updated
 //! in the same transaction as every append, so deleting trailing rows is detected.
 
@@ -30,6 +34,9 @@ const K_ANCHOR_HASH: &str = "audit_anchor_hash";
 const K_ANCHOR_MAC: &str = "audit_anchor_mac";
 const K_KEYED_FROM: &str = "audit_keyed_from_id";
 const K_KEYED_MAC: &str = "audit_keyed_from_mac";
+const K_PRUNE_ID: &str = "audit_prune_id";
+const K_PRUNE_HASH: &str = "audit_prune_hash";
+const K_PRUNE_MAC: &str = "audit_prune_mac";
 
 /// Secret for the keyed audit chain (HMAC-SHA256).
 #[derive(Clone)]
@@ -182,6 +189,13 @@ fn anchor_mac(key: &AuditKey, id: i64, hash: &[u8]) -> [u8; 32] {
     key.mac(&m)
 }
 
+fn prune_mac(key: &AuditKey, id: i64, hash: &[u8]) -> [u8; 32] {
+    let mut m = b"bridgex-audit-prune".to_vec();
+    m.extend_from_slice(&id.to_le_bytes());
+    m.extend_from_slice(hash);
+    key.mac(&m)
+}
+
 fn boundary_mac(key: &AuditKey, id: i64) -> [u8; 32] {
     let mut m = b"bridgex-audit-keyed-from".to_vec();
     m.extend_from_slice(&id.to_le_bytes());
@@ -213,6 +227,21 @@ fn tail(conn: &Connection) -> Result<Option<(i64, Vec<u8>)>, StoreError> {
         .optional()?)
 }
 
+/// Checkpoint left by [`prune_before`]: id and hash of the last removed row.
+fn prune_checkpoint(conn: &Connection) -> Result<Option<(i64, Vec<u8>)>, StoreError> {
+    let id = meta_get(conn, K_PRUNE_ID)?.and_then(|v| v.parse().ok());
+    let hash = meta_get(conn, K_PRUNE_HASH)?.and_then(|v| unhex(&v));
+    Ok(id.zip(hash))
+}
+
+/// Where the chain continues from: the tail, else the prune checkpoint, else genesis.
+fn chain_head(conn: &Connection) -> Result<(i64, Vec<u8>), StoreError> {
+    if let Some(t) = tail(conn)? {
+        return Ok(t);
+    }
+    Ok(prune_checkpoint(conn)?.unwrap_or((0, GENESIS.to_vec())))
+}
+
 /// Records the keyed-chain boundary (first row id that will be HMAC'd) if not yet recorded.
 /// Called by [`append`] and by the writer at startup. No-op for an unkeyed chain.
 pub fn introduce_key(conn: &Connection, key: Option<&AuditKey>) -> Result<(), StoreError> {
@@ -226,7 +255,7 @@ pub fn introduce_key(conn: &Connection, key: Option<&AuditKey>) -> Result<(), St
     meta_set(conn, K_KEYED_FROM, &next.to_string())?;
     meta_set(conn, K_KEYED_MAC, &hex(&boundary_mac(key, next)))?;
     // Authenticate the current tail as the anchor from the moment the key is introduced.
-    let (id, hash) = tail(conn)?.unwrap_or((0, GENESIS.to_vec()));
+    let (id, hash) = chain_head(conn)?;
     set_anchor(conn, Some(key), id, &hash)
 }
 
@@ -262,7 +291,7 @@ pub fn append(
         ));
     }
     introduce_key(conn, key)?;
-    let prev: Vec<u8> = tail(conn)?.map_or_else(|| GENESIS.to_vec(), |(_, h)| h);
+    let prev: Vec<u8> = chain_head(conn)?.1;
     let details = e.details.to_string();
     let hash = row_hash(
         key,
@@ -344,14 +373,24 @@ pub fn verify_chain(conn: &Connection, key: Option<&AuditKey>) -> Result<ChainRe
     } else if let Some(b) = boundary {
         return bad(0, b);
     }
+    let (base_id, base_hash) = prune_checkpoint(conn)?.unwrap_or((0, GENESIS.to_vec()));
+    if base_id > 0 {
+        // A prune checkpoint replaces the genesis value; with a key it must be authentic.
+        if let Some(key) = key {
+            let m = meta_get(conn, K_PRUNE_MAC)?.and_then(|v| unhex(&v));
+            if !m.is_some_and(|m| bool::from(m.ct_eq(&prune_mac(key, base_id, &base_hash)[..]))) {
+                return bad(0, base_id);
+            }
+        }
+    }
     let mut stmt = conn.prepare(
         "SELECT id, ts, actor, action, target, details, ip, prev_hash, hash \
          FROM audit_log ORDER BY id",
     )?;
     let mut rows = stmt.query([])?;
-    let mut expected_prev = GENESIS.to_vec();
+    let mut expected_prev = base_hash.clone();
     let mut count = 0u64;
-    let mut last: (i64, Vec<u8>) = (0, GENESIS.to_vec());
+    let mut last: (i64, Vec<u8>) = (base_id, base_hash);
     while let Some(r) = rows.next()? {
         let id: i64 = r.get(0)?;
         let ts: i64 = r.get(1)?;
@@ -379,7 +418,7 @@ pub fn verify_chain(conn: &Connection, key: Option<&AuditKey>) -> Result<ChainRe
                 ip.as_deref(),
             ],
         );
-        if prev != expected_prev || hash != want {
+        if id <= base_id || prev != expected_prev || hash != want {
             return bad(count, id);
         }
         expected_prev.clone_from(&hash);
@@ -405,6 +444,159 @@ pub fn verify_chain(conn: &Connection, key: Option<&AuditKey>) -> Result<ChainRe
         rows: count,
         first_bad: None,
     })
+}
+
+/// What [`prune_before`] did (or, for a dry run, would do).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PruneOutcome {
+    /// Rows removed (or that would be removed).
+    pub rows: u64,
+    /// Highest removed id; `None` when nothing is older than the cutoff.
+    pub up_to_id: Option<i64>,
+    pub dry_run: bool,
+    /// Rows left after the prune, the `audit.pruned` row included.
+    pub remaining: u64,
+}
+
+const NO_DELETE_TRIGGER: &str = "CREATE TRIGGER audit_no_delete BEFORE DELETE ON audit_log \
+     BEGIN SELECT RAISE(ABORT,'audit_log is append-only'); END";
+
+/// Removes the leading run of audit rows older than `cutoff_ms` and keeps the chain verifiable.
+/// The newest row is never removed.
+///
+/// The chain is verified first (a broken chain is refused, so a checkpoint never blesses
+/// tampering). In one transaction the delete trigger is dropped, the prefix deleted, the trigger
+/// recreated, a checkpoint (id and hash of the last removed row, MAC'd when keyed) stored in
+/// `meta`, and an `audit.pruned` row appended; the chain is verified again before commit and the
+/// whole change is rolled back if it does not pass. `dry_run` only counts.
+pub fn prune_before(
+    conn: &mut Connection,
+    key: Option<&AuditKey>,
+    cutoff_ms: i64,
+    now_ms: i64,
+    actor: &str,
+    dry_run: bool,
+) -> Result<PruneOutcome, StoreError> {
+    let rep = verify_chain(conn, key)?;
+    if let Some(id) = rep.first_bad {
+        return Err(StoreError::Invalid(format!(
+            "audit chain does not verify (first bad id {id}); refusing to prune"
+        )));
+    }
+    let t = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    // Only a leading run counts, so the remaining rows stay one contiguous chain.
+    let first_keep: Option<i64> = t.query_row(
+        "SELECT MIN(id) FROM audit_log WHERE ts >= ?1",
+        [cutoff_ms],
+        |r| r.get(0),
+    )?;
+    let up_to: Option<i64> = match first_keep {
+        Some(k) => Some(k - 1),
+        // The newest row always stays: ids are not AUTOINCREMENT, so an emptied table would
+        // hand out ids that collide with the checkpoint.
+        None => t.query_row("SELECT MAX(id) - 1 FROM audit_log", [], |r| r.get(0))?,
+    };
+    let rows: i64 = match up_to {
+        Some(u) => t.query_row("SELECT COUNT(*) FROM audit_log WHERE id <= ?1", [u], |r| {
+            r.get(0)
+        })?,
+        None => 0,
+    };
+    let total: i64 = t.query_row("SELECT COUNT(*) FROM audit_log", [], |r| r.get(0))?;
+    let (Some(up_to), true) = (up_to, rows > 0) else {
+        return Ok(PruneOutcome {
+            rows: 0,
+            up_to_id: None,
+            dry_run,
+            remaining: u64::try_from(total).unwrap_or(0),
+        });
+    };
+    let rows_u = u64::try_from(rows).unwrap_or(0);
+    if dry_run {
+        return Ok(PruneOutcome {
+            rows: rows_u,
+            up_to_id: Some(up_to),
+            dry_run,
+            remaining: u64::try_from(total - rows).unwrap_or(0),
+        });
+    }
+    let hash: Vec<u8> = t.query_row("SELECT hash FROM audit_log WHERE id = ?1", [up_to], |r| {
+        r.get(0)
+    })?;
+    t.execute_batch("DROP TRIGGER audit_no_delete")?;
+    t.execute("DELETE FROM audit_log WHERE id <= ?1", [up_to])?;
+    t.execute_batch(NO_DELETE_TRIGGER)?;
+    meta_set(&t, K_PRUNE_ID, &up_to.to_string())?;
+    meta_set(&t, K_PRUNE_HASH, &hex(&hash))?;
+    match key {
+        Some(k) => meta_set(&t, K_PRUNE_MAC, &hex(&prune_mac(k, up_to, &hash)))?,
+        None => {
+            t.execute("DELETE FROM meta WHERE k = ?1", [K_PRUNE_MAC])?;
+        }
+    }
+    let details = serde_json::json!({
+        "rows": rows,
+        "up_to_id": up_to,
+        "cutoff": cutoff_ms,
+    });
+    append(
+        &t,
+        key,
+        now_ms,
+        &AuditEntry {
+            actor,
+            action: "audit.pruned",
+            target: None,
+            details: &details,
+            ip: None,
+        },
+    )?;
+    let after = verify_chain(&t, key)?;
+    if let Some(id) = after.first_bad {
+        return Err(StoreError::Invalid(format!(
+            "audit chain would not verify after pruning (first bad id {id}); rolled back"
+        )));
+    }
+    t.commit()?;
+    Ok(PruneOutcome {
+        rows: rows_u,
+        up_to_id: Some(up_to),
+        dry_run,
+        remaining: after.rows,
+    })
+}
+
+/// `bridgex-server prune-audit`: opens the database file `db` (which must already be at this
+/// binary's schema version) and runs [`prune_before`] for rows older than `days` days as of
+/// `now_ms`. Safe while the server runs (the write is one short immediate transaction).
+pub fn prune_file(
+    db: &Path,
+    key: Option<&AuditKey>,
+    days: u32,
+    now_ms: i64,
+    dry_run: bool,
+) -> Result<PruneOutcome, StoreError> {
+    if !db.is_file() {
+        return Err(StoreError::Invalid(format!(
+            "database {} does not exist",
+            db.display()
+        )));
+    }
+    let mut conn = Connection::open(db)?;
+    conn.busy_timeout(std::time::Duration::from_secs(10))?;
+    let found: u32 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    let supported = super::schema_version();
+    if found != supported {
+        return Err(if found > supported {
+            StoreError::NewerSchema { found, supported }
+        } else {
+            StoreError::Invalid(format!(
+                "database schema version {found} is older than {supported}; start the server once to migrate it"
+            ))
+        });
+    }
+    let cutoff = now_ms.saturating_sub(i64::from(days).saturating_mul(86_400_000));
+    prune_before(&mut conn, key, cutoff, now_ms, "cli:prune-audit", dry_run)
 }
 
 #[cfg(test)]
@@ -679,6 +871,59 @@ mod tests {
         conn.execute("DELETE FROM meta WHERE k LIKE 'audit_keyed%'", [])
             .unwrap();
         assert!(!verify_chain(&conn, Some(&k)).unwrap().ok());
+    }
+
+    #[test]
+    fn prune_keeps_chain_valid_keyed_and_unkeyed() {
+        for k in [None, Some(key(8))] {
+            let (_d, mut conn) = open(k.as_ref(), 6);
+            // ts of row n is n-1 (0..5): cutoff 3 removes ids 1..=3.
+            let dry = prune_before(&mut conn, k.as_ref(), 3, 100, "cli:test", true).unwrap();
+            assert_eq!((dry.rows, dry.up_to_id, dry.remaining), (3, Some(3), 3));
+            assert_eq!(verify_chain(&conn, k.as_ref()).unwrap().rows, 6, "dry run");
+            let out = prune_before(&mut conn, k.as_ref(), 3, 100, "cli:test", false).unwrap();
+            assert_eq!((out.rows, out.up_to_id, out.remaining), (3, Some(3), 4));
+            let rep = verify_chain(&conn, k.as_ref()).unwrap();
+            assert!(rep.ok(), "{rep:?}");
+            assert_eq!(rep.rows, 4);
+            let last: String = conn
+                .query_row(
+                    "SELECT action FROM audit_log ORDER BY id DESC LIMIT 1",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(last, "audit.pruned");
+            // Still append-only, and appends keep chaining.
+            assert!(conn.execute("DELETE FROM audit_log", []).is_err());
+            add(&conn, k.as_ref(), 50);
+            assert!(verify_chain(&conn, k.as_ref()).unwrap().ok());
+            // Nothing older: no-op, no new row.
+            let again = prune_before(&mut conn, k.as_ref(), 0, 200, "cli:test", false).unwrap();
+            assert_eq!((again.rows, again.up_to_id), (0, None));
+            // Prune everything older: the newest row stays, the pruned row chains after it.
+            prune_before(&mut conn, k.as_ref(), i64::MAX, 300, "cli:test", false).unwrap();
+            let rep = verify_chain(&conn, k.as_ref()).unwrap();
+            assert!(rep.ok() && rep.rows == 2, "{rep:?}");
+        }
+    }
+
+    #[test]
+    fn prune_checkpoint_forgery_and_broken_chain_refused() {
+        let k = key(9);
+        let (_d, mut conn) = open(Some(&k), 5);
+        prune_before(&mut conn, Some(&k), 2, 100, "cli:t", false).unwrap();
+        assert!(verify_chain(&conn, Some(&k)).unwrap().ok());
+        conn.execute("DELETE FROM meta WHERE k = 'audit_prune_mac'", [])
+            .unwrap();
+        assert!(!verify_chain(&conn, Some(&k)).unwrap().ok());
+        // A tampered log is not blessed by pruning.
+        let (_d2, mut c2) = open(None, 4);
+        c2.execute_batch("DROP TRIGGER audit_no_update").unwrap();
+        c2.execute("UPDATE audit_log SET actor = 'evil' WHERE id = 2", [])
+            .unwrap();
+        let e = prune_before(&mut c2, None, 100, 1, "cli:t", false).unwrap_err();
+        assert!(e.to_string().contains("refusing to prune"), "{e}");
     }
 
     #[test]

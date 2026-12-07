@@ -198,6 +198,48 @@ pub fn role_perms(conn: &Connection) -> Result<RolePerms, StoreError> {
     Ok(v.map_or_else(RolePerms::default, |v| RolePerms::from_json(&v)))
 }
 
+/// Permission keys before and after a role edit.
+pub type PermChange = (Vec<&'static str>, Vec<&'static str>);
+
+/// Stores a new permission set for `role` and audits `role.permission` (`{from,to}`) in the
+/// same transaction. Returns `None` (nothing written, nothing audited) when the set is
+/// unchanged, else `(from, to)` as permission keys.
+pub fn set_role_permissions(
+    conn: &mut Connection,
+    key: Option<&AuditKey>,
+    (actor, ip): (&str, Option<&str>),
+    role: Role,
+    perms: &[crate::admin_web::perm::Permission],
+    now: i64,
+) -> Result<Option<PermChange>, StoreError> {
+    let t = tx(conn)?;
+    let mut map = role_perms(&t)?;
+    let from = map.list(role);
+    map.set(role, perms.iter().copied());
+    let to = map.list(role);
+    if from == to {
+        return Ok(None);
+    }
+    t.execute(
+        "INSERT OR REPLACE INTO meta (k, v) VALUES (?1, ?2)",
+        params![K_ROLE_PERMS, map.to_json()],
+    )?;
+    append(
+        &t,
+        key,
+        &AuditRow {
+            ts: now,
+            actor: actor.to_owned(),
+            action: "role.permission",
+            target: Some(format!("role:{}", role.as_str())),
+            details: serde_json::json!({ "from": from, "to": to }),
+            ip: ip.map(str::to_owned),
+        },
+    )?;
+    t.commit()?;
+    Ok(Some((from, to)))
+}
+
 pub fn touch(conn: &Connection, id_sha256: &[u8; 32], now: i64) -> Result<(), StoreError> {
     conn.execute(
         "UPDATE admin_sessions SET last_seen_at = ?2 WHERE id_sha256 = ?1",

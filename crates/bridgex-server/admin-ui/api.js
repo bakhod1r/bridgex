@@ -54,6 +54,7 @@ async function send(url, method, body, signal, auth, noTouch) {
 export const api = (method, path, body, opts = {}) => send('/admin/api' + path, method, body, opts.signal, true, opts.noTouch);
 export const get = (path, opts) => api('GET', path, undefined, opts);
 export const post = (path, body = {}, opts) => api('POST', path, body, opts);
+export const put = (path, body, opts) => api('PUT', path, body, opts);
 export const patch = (path, body, opts) => api('PATCH', path, body, opts);
 export const del = (path, opts) => api('DELETE', path, undefined, opts);
 

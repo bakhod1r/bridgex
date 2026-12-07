@@ -10,6 +10,7 @@ const root = document.getElementById('root');
 
 const PAGES = [
   { name: 'overview', label: 'Overview', icon: 'grid', perm: 'view_dashboard', group: 'Monitor', load: () => import('./pages/overview.js') },
+  { name: 'stats', label: 'Statistics', icon: 'pulse', perm: 'view_dashboard', group: 'Monitor', load: () => import('./pages/stats.js') },
   { name: 'tunnels', label: 'Tunnels', icon: 'link', perm: 'view_tunnels', group: 'Monitor', load: () => import('./pages/tunnels.js') },
   { name: 'activity', label: 'Activity', icon: 'pulse', perm: 'view_activity', group: 'Monitor', load: () => import('./pages/activity.js') },
   { name: 'users', label: 'Users', icon: 'users', perm: 'manage_users', group: 'Manage', load: () => import('./pages/users.js') },
